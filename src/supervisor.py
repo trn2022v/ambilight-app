@@ -22,16 +22,19 @@ class Supervisor:
 
     ``engine_cmd`` — чем запускать движок (``[sys.executable, "ambilight.py"]``
     или путь к собранному exe). Остальные пути передаются флагами
-    ``--engine --config --log --status --pause-file``.
+    ``--engine --config --log --status --pause-file --front-file``.
     """
 
     def __init__(self, engine_cmd: list[str], config_path: Path, log_path: Path,
-                 status_path: Path, pause_path: Path) -> None:
+                 status_path: Path, pause_path: Path,
+                 front_path: Path | None = None) -> None:
         self.engine_cmd = [str(part) for part in engine_cmd]
         self.config_path = Path(config_path)
         self.log_path = Path(log_path)
         self.status_path = Path(status_path)
         self.pause_path = Path(pause_path)
+        self.front_path = (Path(front_path) if front_path is not None
+                           else self.status_path.parent / "front.json")
         self._proc: subprocess.Popen | None = None
         self._stopped = False
         self._shutdown = False
@@ -54,6 +57,7 @@ class Supervisor:
             "--log", str(self.log_path),
             "--status", str(self.status_path),
             "--pause-file", str(self.pause_path),
+            "--front-file", str(self.front_path),
         ]
 
     def is_running(self) -> bool:

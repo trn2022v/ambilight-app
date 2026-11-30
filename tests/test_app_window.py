@@ -420,10 +420,13 @@ def test_tray_menu_has_translated_open_and_live_pause_label(tmp_path, monkeypatc
     monkeypatch.setattr(instance, "_tray_image", lambda: object())
     try:
         assert instance._start_tray() is True
-        open_item, pause_item, _exit_item = menu_items
+        open_item, pause_item, exit_item = menu_items
 
-        assert open_item.text == i18n.tr("open")
-        assert open_item.text != "open"
+        assert callable(open_item.text)
+        assert open_item.text(None) == i18n.tr("open")
+        assert open_item.text(None) != "open"
+        assert callable(exit_item.text)
+        assert exit_item.text(None) == i18n.tr("exit")
         assert callable(pause_item.text)
         assert pause_item.text(None) == i18n.tr("pause")
 
@@ -734,7 +737,7 @@ def test_language_switch_rerenders_and_keeps_unsaved_values(tmp_path):
 
         instance.bright_var.set(77)          # ещё не записано на диск
         instance.set_status({"state": "connected"})
-        instance.language_var.set("en")      # trace перерисовывает окно
+        instance.language_buttons["en"].invoke()   # настоящий клик по переключателю
 
         assert i18n.current_language() == "en"
         assert instance.find_button.cget("text") == "Find lamp"
@@ -748,7 +751,7 @@ def test_language_switch_rerenders_and_keeps_unsaved_values(tmp_path):
         assert instance.bright_var.get() == 77
         assert read_config(tmp_path)["bright"] == 77
 
-        instance.language_var.set("ru")
+        instance.language_buttons["ru"].invoke()
         assert instance.light_title_label.cget("text") == "Свет"
         assert read_config(tmp_path)["language"] == "ru"
     finally:
@@ -761,7 +764,7 @@ def test_language_switch_keeps_front_slider_positions(tmp_path):
     try:
         instance.front_bright_var.set(23)
         instance.front_ct_var.set(5200)
-        instance.language_var.set("en")
+        instance.language_buttons["en"].invoke()
         assert instance.front_bright_var.get() == 23
         assert instance.front_ct_var.get() == 5200
         assert read_config(tmp_path)["front_bright"] == 23
@@ -818,11 +821,147 @@ def test_selected_zone_and_language_are_accented(tmp_path):
         assert instance.zone_radio_1.cget("bg") == accent
         assert instance.zone_radio_2.cget("bg") == idle
         assert instance.language_buttons["ru"].cget("bg") == accent
-        assert instance.language_buttons["en"].cget("bg") == idle
+        assert instance.language_buttons["en"].cget("bg") == app_module.PALETTE["bg"]
+        assert instance.language_buttons["en"].cget("highlightbackground") == \
+            app_module.PALETTE["border"]
 
         instance.zone_radio_2.invoke()
         assert instance.zone_radio_2.cget("bg") == accent
         assert instance.zone_radio_1.cget("bg") == idle
     finally:
         i18n.set_language("en")
+        instance.destroy()
+
+def _install_fake_tray(monkeypatch, menu_items, stopped):
+    class FakeMenuItem:
+        def __init__(self, text, action, default=False):
+            self.text = text
+            self.action = action
+            self.default = default
+
+    class FakeMenu:
+        def __init__(self, *items):
+            self.items = items
+            menu_items.extend(items)
+
+    class FakeIcon:
+        def __init__(self, name, image, title, menu):
+            self.menu = menu
+
+        def run_detached(self):
+            pass
+
+        def update_menu(self):
+            pass
+
+        def stop(self):
+            stopped.append(1)
+
+    fake_pystray = types.SimpleNamespace(
+        Menu=FakeMenu, MenuItem=FakeMenuItem, Icon=FakeIcon)
+    monkeypatch.setitem(sys.modules, "pystray", fake_pystray)
+
+
+def test_language_switch_and_settings_do_not_restart_the_tray(tmp_path,
+                                                              monkeypatch):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10",
+                                   "language": "ru"})
+    menu_items = []
+    stopped = []
+    _install_fake_tray(monkeypatch, menu_items, stopped)
+    monkeypatch.setattr(instance, "_tray_image", lambda: object())
+    try:
+        assert instance._start_tray() is True
+        icon = instance._tray_icon
+        open_item = menu_items[0]
+        assert open_item.text(None) == i18n.tr("open")
+
+        instance.language_buttons["en"].invoke()
+        assert instance._tray_icon is icon          # тот же значок
+        assert stopped == []                        # не перезапускали
+        assert open_item.text(None) == "Open"       # подпись живая
+
+        instance.zones_var.set(1)                   # настройка — не трей
+        assert instance._tray_icon is icon
+        assert stopped == []
+    finally:
+        i18n.set_language("en")
+        instance.destroy()
+
+
+def test_front_slider_writes_are_debounced_to_the_last_value(tmp_path,
+                                                             monkeypatch):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    calls = []
+    monkeypatch.setattr(app_module.paths, "save_front",
+                        lambda *args: calls.append(args))
+    try:
+        instance.front_bright_var.set(33)
+        assert calls == []                    # запись отложена
+
+        instance._flush_front_write()
+        assert calls[-1][1:] == (33, 4000)
+
+        instance.front_bright_var.set(44)
+        instance.front_bright_var.set(55)
+        assert len(calls) == 1                # пачка ещё не записана
+        instance._flush_front_write()
+        assert len(calls) == 2                # одна запись на пачку
+        assert calls[-1][1:] == (55, 4000)    # последнее значение не потеряно
+    finally:
+        instance.destroy()
+
+
+def test_front_write_failure_is_retried_once_and_never_shown(tmp_path,
+                                                             monkeypatch):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    calls = []
+
+    def locked(*args):
+        calls.append(args)
+        raise PermissionError("[WinError 5] front.json.123.tmp")
+
+    monkeypatch.setattr(app_module.paths, "save_front", locked)
+    try:
+        instance.front_bright_var.set(41)
+        instance._flush_front_write()
+        assert len(calls) == 1
+        assert instance._error is None
+        assert "WinError" not in instance.status_var.get()
+
+        deadline = time.monotonic() + 3.0
+        while len(calls) < 2 and time.monotonic() < deadline:
+            instance.root.update()
+            time.sleep(0.01)
+
+        assert len(calls) == 2                # ровно один повтор
+        assert instance._front_retry_job is None
+        assert instance._error is None
+        assert "WinError" not in instance.status_var.get()
+    finally:
+        instance.destroy()
+
+
+def test_error_key_is_retranslated_on_language_switch(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10",
+                                   "language": "ru"})
+    try:
+        instance._set_error("")               # ключ not_found
+        assert instance.status_var.get() == i18n.tr("not_found")
+
+        instance.language_buttons["en"].invoke()
+        assert instance.status_var.get() == "No lamp found."
+    finally:
+        i18n.set_language("en")
+        instance.destroy()
+
+
+def test_custom_front_path_is_passed_to_the_engine(tmp_path):
+    custom = tmp_path / "custom-front.json"
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"},
+                        front_path=custom)
+    try:
+        command = instance.supervisor.command()
+        assert command[command.index("--front-file") + 1] == str(custom)
+    finally:
         instance.destroy()

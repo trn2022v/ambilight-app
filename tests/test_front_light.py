@@ -217,18 +217,18 @@ def test_explicit_front_file_overrides_the_status_directory(
     run = EngineRun(engine, monkeypatch, tmp_path, seconds=5.0,
                     front_file=custom)
     try:
-        assert run.wait_for(lambda: len(lamp.front_commands()) >= 2)
-        startup = [obj["params"] for _, obj in lamp.front_commands()]
-        assert startup == [[60, "smooth", 200], [4000, "smooth", 200]]
+        # Пока файла нет, дефолты из config.json не должны трогать лампу.
+        time.sleep(0.8)
+        assert lamp.front_commands() == []
         # значение рядом со status.json не должно читаться
         (tmp_path / "front.json").write_text(
             '{"bright": 10, "ct": 2800}', encoding="utf-8")
         time.sleep(0.6)
-        assert len(lamp.front_commands()) == 2
+        assert len(lamp.front_commands()) == 0
 
         custom.write_text('{"bright": 45, "ct": 4300}', encoding="utf-8")
-        assert run.wait_for(lambda: len(lamp.front_commands()) >= 4)
-        assert [obj["params"] for _, obj in lamp.front_commands()[2:]] == [
+        assert run.wait_for(lambda: len(lamp.front_commands()) >= 2)
+        assert [obj["params"] for _, obj in lamp.front_commands()] == [
             [45, "smooth", 200], [4300, "smooth", 200]]
     finally:
         run.stop()
@@ -273,10 +273,25 @@ class FakeUdp:
         return True
 
 
+def test_front_light_waits_for_the_first_successful_read(tmp_path):
+    import ambilight
+
+    path = tmp_path / "front.json"
+    front = ambilight.FrontLight(path, 40, 3000)
+    udp = FakeUdp()
+
+    assert front.tick(udp, now=10.0) is None            # файла ещё нет
+    path.write_text('{"bright": 45, "ct": 3100}', encoding="utf-8")
+    front.poll(now=10.1)
+    assert front.tick(udp, now=10.2) == "set_bright"
+    assert udp.sent[0] == ("set_bright", [45, "smooth", 200])
+
+
 def test_front_light_sends_at_most_one_command_per_150ms():
     import ambilight
 
     front = ambilight.FrontLight(None, 40, 3000)
+    front.seen = True
     udp = FakeUdp()
 
     assert front.tick(udp, now=10.0) == "set_bright"
@@ -291,6 +306,7 @@ def test_front_light_survives_a_failed_send():
     import ambilight
 
     front = ambilight.FrontLight(None, 40, 3000)
+    front.seen = True
     udp = FakeUdp()
     udp.broken = True
 

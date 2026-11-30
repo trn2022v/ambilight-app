@@ -248,3 +248,9 @@ def test_leftover_pause_flag_is_cleared_on_start(sup):
         assert not sup.pause_path.exists()
     finally:
         sup.stop()
+
+def test_command_passes_the_front_file_path(tmp_path):
+    sup = make_supervisor(tmp_path)
+    cmd = sup.command()
+    assert cmd[cmd.index("--front-file") + 1] == str(
+        tmp_path / "front.json")

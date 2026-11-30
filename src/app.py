@@ -34,6 +34,8 @@ DISCOVER_POLL_MS = 200
 ACTION_POLL_MS = 200
 RESTART_DELAY_MS = 400
 SAVE_DELAY_MS = 300
+FRONT_WRITE_DELAY_MS = 80
+FRONT_RETRY_DELAY_MS = 30
 REDISCOVER_AFTER = 30.0
 WINDOW_WIDTH = 460
 WINDOW_HEIGHT = 540
@@ -52,6 +54,8 @@ PALETTE = {
     "accent": "#ffb020",
     "accent_dim": "#3b3120",
     "control": "#232833",
+    "track": "#3c4554",
+    "soft": "#c6ced9",
 }
 
 
@@ -310,7 +314,7 @@ class AmbilightApp:
             i18n.set_language(self.settings.language)
         self.supervisor = Supervisor(
             engine_cmd or _engine_command(), self.config_path, self.log_path,
-            self.status_path, self.pause_path)
+            self.status_path, self.pause_path, front_path=self.front_path)
 
         self.root = tk.Tk()
         self.root.withdraw()
@@ -332,7 +336,11 @@ class AmbilightApp:
         self._status_job: str | None = None
         self._actions_job: str | None = None
         self._save_job: str | None = None
+        self._front_job: str | None = None
+        self._front_retry_job: str | None = None
         self._error: str | None = None
+        self._error_key: str | None = None
+        self._error_text: str | None = None
         self._hint_key: str | None = None
         self._last_status: dict | None = None
         self._zone_labels: dict[int, ttk.Label] = {}
@@ -397,7 +405,7 @@ class AmbilightApp:
                   background=[("active", "#ffc247")])
         style.configure(
             "Accent.Horizontal.TScale", background=PALETTE["accent"],
-            troughcolor=PALETTE["control"],
+            troughcolor=PALETTE["track"],
             bordercolor=PALETTE["card"],
             lightcolor=PALETTE["accent"],
             darkcolor=PALETTE["accent"])
@@ -445,7 +453,7 @@ class AmbilightApp:
             text: value for value, text in self._shutdown_to_text.items()}
 
         self.outer = tk.Frame(self.root, bg=PALETTE["bg"])
-        self.outer.grid(row=0, column=0, sticky="nsew", padx=14, pady=8)
+        self.outer.grid(row=0, column=0, sticky="nsew", padx=14, pady=6)
         self.outer.columnconfigure(0, weight=1)
         self.root.columnconfigure(0, weight=1)
 
@@ -461,7 +469,7 @@ class AmbilightApp:
             button = tk.Radiobutton(
                 languages, text=i18n.tr("language_" + code),
                 variable=self.language_var, value=code, indicatoron=False,
-                bd=0, relief="flat", highlightthickness=0, cursor="hand2",
+                bd=0, relief="flat", highlightthickness=1, cursor="hand2",
                 font=_font(9, True), padx=9, pady=2)
             button.pack(side="left", padx=(4, 0))
             self.language_buttons[code] = button
@@ -536,9 +544,9 @@ class AmbilightApp:
         self.zone_radio_3 = self._zone_radio(
             zones, 0, i18n.tr("zones_3"), 3, column=3)
         self._label(zones, variable=self.zone_note_var,
-                    fg=PALETTE["muted"], size=8,
+                    fg=PALETTE["soft"], size=9,
                     wraplength=ZONE_WRAP).grid(
-            row=1, column=0, columnspan=4, sticky="w", pady=(0, 0))
+            row=1, column=0, columnspan=4, sticky="w", pady=(2, 0))
 
         self.advanced_button = ttk.Button(
             backlight, style="Card.TButton",
@@ -596,12 +604,10 @@ class AmbilightApp:
         self.light_title_label = self._card_title(light, i18n.tr("light"))
         self.front_bright_scale = self._scale_row(
             light, 1, i18n.tr("front_brightness"), self.front_bright_var,
-            1, 100, self.front_bright_value_var,
-            command=self._on_front_change)
+            1, 100, self.front_bright_value_var)
         self.front_ct_scale = self._scale_row(
             light, 2, i18n.tr("front_temperature"), self.front_ct_var,
-            2700, 6500, self.front_ct_value_var,
-            command=self._on_front_change)
+            2700, 6500, self.front_ct_value_var)
 
         self.hint_label = self._label(
             self.outer, variable=self.hint_var, fg=PALETTE["muted"],
@@ -610,7 +616,8 @@ class AmbilightApp:
         self.hint_label.grid_remove()
 
         bottom = tk.Frame(self.outer, bg=PALETTE["bg"])
-        bottom.grid(row=5, column=0, sticky="ew", pady=(2, 0))
+        bottom.grid(row=5, column=0, sticky="ew", pady=(1, 0))
+        bottom.columnconfigure(1, weight=1)
         self.pause_button = ttk.Button(bottom, style="Accent.TButton",
                                        command=self.toggle_pause)
         self.pause_button.grid(row=0, column=0)
@@ -620,7 +627,7 @@ class AmbilightApp:
             fg=PALETTE["text"], activebackground=PALETTE["bg"],
             activeforeground=PALETTE["text"], selectcolor=PALETTE["control"],
             highlightthickness=0, bd=0, font=_font(9))
-        self.autostart_check.grid(row=0, column=1, padx=(12, 0), sticky="w")
+        self.autostart_check.grid(row=0, column=1, sticky="e")
 
     def _paint_choice(self, widget, selected: bool) -> None:
         """Пилюля-переключатель: выбранная — акцентная с тёмным текстом."""
@@ -636,9 +643,20 @@ class AmbilightApp:
                              selectcolor=PALETTE["control"])
 
     def _paint_language_buttons(self) -> None:
+        """Оба варианта языка — пилюли: активная заливка, вторая с контуром."""
         current = self.language_var.get()
         for code, button in self.language_buttons.items():
-            self._paint_choice(button, code == current)
+            selected = code == current
+            button.configure(
+                bg=PALETTE["accent"] if selected else PALETTE["bg"],
+                fg="#101216" if selected else PALETTE["text"],
+                activebackground="#ffc247" if selected else PALETTE["control"],
+                activeforeground="#101216" if selected else PALETTE["text"],
+                highlightbackground=(PALETTE["accent"] if selected
+                                     else PALETTE["border"]),
+                highlightcolor=(PALETTE["accent"] if selected
+                                else PALETTE["border"]),
+                selectcolor=PALETTE["accent"])
 
     def _paint_zone_radios(self) -> None:
         selected = self._int_value(self.zones_var, self.settings.zones)
@@ -658,7 +676,7 @@ class AmbilightApp:
             anchor="w", bd=0, relief="flat", highlightthickness=0,
             font=_font(9), cursor="hand2", padx=8, pady=2)
         radio.grid(row=row, column=column, sticky="w", pady=(1, 0),
-                   padx=(0, 6))
+                   padx=(0, 10))
         self._zone_labels[value] = radio
         self._paint_choice(radio, value == self._int_value(
             self.zones_var, self.settings.zones))
@@ -666,18 +684,19 @@ class AmbilightApp:
 
     def _scale_row(self, parent, row: int, label: str, variable,
                    low: float, high: float,
-                   value_var: tk.StringVar, command=None):
+                   value_var: tk.StringVar):
         """Ползунок с подписью и значением.
 
         ``ttk.Scale`` непрерывный: шаг настройки не задаётся, а значения
         округляются при сборе настроек (1 знак у насыщенности, 2 у полосы).
+        Обработчик события один — trace на переменной; ``-command`` не нужен,
+        иначе каждое движение слайдера шло бы по двум путям.
         """
         label_widget = self._label(parent, label, width=17)
         label_widget.grid(row=row, column=0, sticky="w", pady=(0, 0))
         scale = ttk.Scale(parent, orient=tk.HORIZONTAL, from_=low, to=high,
                           length=150, variable=variable,
-                          style="Accent.Horizontal.TScale",
-                          command=command or self._on_change)
+                          style="Accent.Horizontal.TScale")
         scale.grid(row=row, column=1, sticky="ew", padx=(4, 8), pady=(0, 0))
         value_widget = self._label(parent, variable=value_var, width=7,
                                   fg=PALETTE["muted"])
@@ -808,6 +827,8 @@ class AmbilightApp:
         if self._save_job is not None:
             self._cancel(self._save_job)
             self._save_job = None
+        if self._front_job is not None or self._front_retry_job is not None:
+            self._flush_front_write()
         self._save()
 
     def _on_change(self, *_args) -> None:
@@ -821,19 +842,54 @@ class AmbilightApp:
         if self.supervisor.is_running():
             self._schedule_restart()
 
-    def _write_front_file(self) -> None:
-        """Записать яркость/температуру переднего света для движка.
+    def _write_front_file(self) -> bool:
+        """Записать яркость/температуру для движка; ошибку не показывать.
 
-        Движок читает ``front.json`` раз в 200 мс, поэтому файл пишется
-        сразу при движении слайдера, а не отложенной записью конфига:
-        иначе свет отставал бы на 300 мс и больше.
+        Возвращает ``True`` при успехе. ``False`` — файл занят другим
+        процессом или диск моргнул: предыдущий ``front.json`` остаётся
+        целым, а вызывающий решает, делать ли одну повторную попытку.
         """
         settings = self.settings.clamp()
         try:
             paths.save_front(self.front_path, settings.front_bright,
                              settings.front_ct)
-        except OSError as exc:
-            self._set_error(str(exc))
+        except OSError:
+            return False
+        return True
+
+    def _schedule_front_write(self) -> None:
+        """Писать ``front.json`` не чаще раза в :data:`FRONT_WRITE_DELAY_MS`.
+
+        Слайдер шлёт события десятки раз в секунду; запись на каждое грела
+        бы диск и подвешивала Tk. Таймер не перезапускается на каждом
+        событии: первое же движение планирует запись через 80 мс, а к этому
+        моменту в переменных уже последнее значение — оно и уйдёт.
+        """
+        if self._front_job is not None:
+            return
+        if self._front_retry_job is not None:
+            self._cancel(self._front_retry_job)
+            self._front_retry_job = None
+        self._front_job = self._after(FRONT_WRITE_DELAY_MS,
+                                      self._flush_front_write)
+
+    def _flush_front_write(self) -> None:
+        """Записать текущие значения сейчас; при сбое — одна тихая попытка."""
+        for attr in ("_front_job", "_front_retry_job"):
+            job = getattr(self, attr)
+            if job is not None:
+                self._cancel(job)
+                setattr(self, attr, None)
+        if not self._write_front_file() and not self._quitting:
+            self._front_retry_job = self._after(FRONT_RETRY_DELAY_MS,
+                                                self._retry_front_write)
+
+    def _retry_front_write(self) -> None:
+        """Единственный повтор; второй сбой оставляет прошлый хороший файл."""
+        self._front_retry_job = None
+        if self._quitting:
+            return
+        self._write_front_file()
 
     def _on_front_change(self, *_args) -> None:
         """Слайдеры карточки «Свет»: файл движку + конфиг без перезапуска."""
@@ -842,7 +898,7 @@ class AmbilightApp:
         self._clear_error()
         self.settings = self._collect_settings().clamp()
         self._refresh_value_labels()
-        self._write_front_file()
+        self._schedule_front_write()
         self._schedule_save()
 
     def _on_language_change(self, *_args) -> None:
@@ -869,15 +925,6 @@ class AmbilightApp:
         except tk.TclError:
             pass
         self._save()
-        self._refresh_tray()
-
-    def _refresh_tray(self) -> None:
-        """Пересобрать меню трея на новом языке (если трей есть)."""
-        if self._tray_icon is None:
-            return
-        self._stop_tray()
-        if not self._start_tray():
-            self._fallback_without_tray()
 
     def _rebuild_widgets(self) -> None:
         """Перерисовать окно на новом языке, не трогая значения и фокус."""
@@ -897,7 +944,7 @@ class AmbilightApp:
             if self._discovering:
                 self.status_var.set("● " + i18n.tr("searching"))
             elif self._error is not None:
-                self.status_var.set(self._error)
+                self.status_var.set(self._error_message())
             elif self._last_status is not None:
                 self.set_status(self._last_status)
             self._refresh_zone_note()
@@ -960,15 +1007,29 @@ class AmbilightApp:
         self._hint_key = key
         self.hint_var.set(i18n.tr(key) if key else text)
 
-    def _set_error(self, text: str) -> None:
-        """Показать текст ошибки, переживающий следующий опрос статуса."""
-        self._error = text or i18n.tr("not_found")
+    def _set_error(self, text: str = "", *, key: str | None = None) -> None:
+        """Показать текст ошибки, переживающий следующий опрос статуса.
+
+        Если ошибка — это известная строка интерфейса, хранится её ключ:
+        при смене языка она перерисуется на новом. Сырые сообщения ОС
+        (``WinError``) показываются как есть.
+        """
+        self._error_key = key or (None if text else "not_found")
+        self._error_text = text or None
+        self._error = self._error_message()
         if hasattr(self, "status_var"):
             self.status_var.set(self._error)
+
+    def _error_message(self) -> str:
+        if self._error_key:
+            return i18n.tr(self._error_key)
+        return self._error_text or i18n.tr("not_found")
 
     def _clear_error(self) -> None:
         """Ошибка снимается только явным действием пользователя."""
         self._error = None
+        self._error_key = None
+        self._error_text = None
 
     def _autostart_target(self) -> tuple[Path, tuple[str, ...]]:
         """Что именно прописать в Run: exe или pythonw + скрипт.
@@ -1187,7 +1248,7 @@ class AmbilightApp:
         if self._quitting:
             return
         if self._error is not None:
-            self.status_var.set(self._error)   # ошибка ждёт действия человека
+            self.status_var.set(self._error_message())  # ошибка ждёт действия
         elif self._discovering:
             pass                          # «Ищу лампы…» важнее статуса движка
         elif not self.settings.ip.strip():
@@ -1382,13 +1443,13 @@ class AmbilightApp:
             return False
         try:
             menu = pystray.Menu(
-                pystray.MenuItem(i18n.tr("open"),
+                pystray.MenuItem(lambda _item: i18n.tr("open"),
                                  lambda *_args: self._actions.put("open"),
                                  default=True),
                 # callable — иначе pystray запоминает текст навсегда
                 pystray.MenuItem(lambda _item: self._pause_text(),
                                  lambda *_args: self._actions.put("pause")),
-                pystray.MenuItem(i18n.tr("exit"),
+                pystray.MenuItem(lambda _item: i18n.tr("exit"),
                                  lambda *_args: self._actions.put("exit")),
             )
             self._tray_icon = pystray.Icon(
@@ -1514,6 +1575,8 @@ class AmbilightApp:
         self._status_job = None
         self._actions_job = None
         self._save_job = None
+        self._front_job = None
+        self._front_retry_job = None
 
     def _fallback_without_tray(self) -> None:
         """Трея нет — крестик должен выходить, а ``--minimized`` не прятать окно."""

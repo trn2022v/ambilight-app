@@ -61,13 +61,29 @@ def front_file_path(status_path: str | Path) -> Path:
 
 
 def save_front(path: str | Path, bright: int, ct: int) -> None:
-    """Записать яркость/температуру переднего света атомарно.
+    """Записать яркость/температуру переднего света.
 
-    Движок читает этот файл раз в 200 мс, поэтому частично записанный JSON
-    был бы равносилен «значений нет». :func:`save_config` уже пишет через
-    временный файл и ``os.replace`` — используем его же.
+    Без ``fsync``: файл читается движком раз в 200 мс, а потеря записи при
+    отключении питания лечится следующим изменением слайдера. Атомарная
+    подмена через ``os.replace`` остаётся — частично записанный JSON движок
+    всё равно считал бы «значений нет».
     """
-    save_config({"bright": int(bright), "ct": int(ct)}, path)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"bright": int(bright), "ct": int(ct)}, f,
+                      ensure_ascii=False, indent=2)
+            f.flush()
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def load_config() -> dict:

@@ -714,7 +714,9 @@ def read_front(path):
 class FrontLight:
     """Яркость и температура основного света — по файлу от окна.
 
-    Значения применяются один раз при старте и дальше только по изменению
+    Значения применяются только после первого успешного чтения файла —
+    окно пишет его до запуска движка, а без файла (старый `.bat`, smoke)
+    команды не трогают физическую крутилку. Дальше — только по изменению
     файла: повтор той же пары не шлёт команду. Отправка не чаще
     :data:`FRONT_GAP`: ``set_bright`` и ``set_ct_abx`` — две разные команды,
     вторая уйдёт следующим тиком. Неудачная отправка не меняет цветовой
@@ -735,6 +737,9 @@ class FrontLight:
         self.last_send = 0.0
         self.sent_bright = None
         self.sent_ct = None
+        # Команды только после того, как окно действительно что-то записало:
+        # иначе каждый старт перебивал бы физическую крутилку дефолтами.
+        self.seen = False
 
     def poll(self, now):
         """Подхватить файл не чаще раза в 200 мс; битый — игнорировать."""
@@ -744,9 +749,12 @@ class FrontLight:
         data = read_front(self.path)
         if data is not None:
             self.target = data
+            self.seen = True
 
     def tick(self, udp, now):
         """Отправить не более одной команды; вернуть её имя или ``None``."""
+        if not self.seen:
+            return None
         if now - self.last_send < self.gap:
             return None
         bright, ct = self.target
