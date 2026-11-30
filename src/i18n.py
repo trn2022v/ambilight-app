@@ -30,14 +30,22 @@ STRINGS: dict[str, dict[str, str]] = {
         "status_already_running": "Движок уже работает в другом окне",
         "find": "Найти лампу",
         "open": "Открыть",
+        "lamp_card": "Лампа",
+        "backlight": "Подсветка",
         "zones": "Зоны:",
-        "zones_1": "1 — крутилка работает",
-        "zones_3": "3 — три цвета, крутилка только на статичном экране",
+        "zones_1": "1 зона",
+        "zones_2": "2 зоны",
+        "zones_3": "3 зоны",
         "zones_custom": "Своё число зон: крутилка работает только на статичном экране.",
         "zones_note": "Крутилка управляет передним светом.",
         "brightness": "Яркость",
         "saturation": "Насыщенность",
-        "strip": "Полоса",
+        "strip_screen": "Полоса экрана, %",
+        "light": "Свет",
+        "front_brightness": "Яркость",
+        "front_temperature": "Температура",
+        "language_ru": "РУ",
+        "language_en": "EN",
         "advanced": "Дополнительно",
         "mode": "режим:",
         "fps": "fps:",
@@ -78,14 +86,22 @@ STRINGS: dict[str, dict[str, str]] = {
         "status_already_running": "The engine is already running in another window",
         "find": "Find lamp",
         "open": "Open",
+        "lamp_card": "Lamp",
+        "backlight": "Backlight",
         "zones": "Zones:",
-        "zones_1": "1 — the dial works",
-        "zones_3": "3 — three colours, the dial works on static screens only",
+        "zones_1": "1 zone",
+        "zones_2": "2 zones",
+        "zones_3": "3 zones",
         "zones_custom": "Custom zone count: the dial works on static screens only.",
         "zones_note": "The dial controls the front light.",
         "brightness": "Brightness",
         "saturation": "Saturation",
-        "strip": "Strip",
+        "strip_screen": "Screen strip, %",
+        "light": "Light",
+        "front_brightness": "Brightness",
+        "front_temperature": "Temperature",
+        "language_ru": "РУ",
+        "language_en": "EN",
         "advanced": "Advanced",
         "mode": "mode:",
         "fps": "fps:",
@@ -139,6 +155,11 @@ def set_language(code: str) -> None:
     """Задать язык интерфейса; всё, кроме ``"ru"``, — английский."""
     global _language
     _language = code if code in _LANGUAGE_NAMES else "en"
+
+
+def current_language() -> str:
+    """Текущий код языка — для переключателя РУ | EN в окне."""
+    return _language
 
 
 def tr(key: str, **kw) -> str:

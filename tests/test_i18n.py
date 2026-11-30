@@ -9,8 +9,11 @@ KEYS = {
     "status_connected", "status_tcp", "status_silent", "status_paused",
     "status_stopped", "status_crashed", "status_starting",
     "status_already_running",
-    "find", "open", "zones", "zones_1", "zones_3", "zones_custom", "zones_note",
-    "brightness", "saturation", "strip", "advanced",
+    "find", "open", "zones", "zones_1", "zones_2", "zones_3", "zones_custom",
+    "zones_note", "lamp_card", "backlight",
+    "brightness", "saturation", "strip_screen", "light",
+    "front_brightness", "front_temperature", "language_ru", "language_en",
+    "advanced",
     "mode", "fps", "min_bright", "shutdown",
     "shutdown_all", "shutdown_rear",
     "pause", "resume", "autostart", "restart", "exit",
@@ -54,6 +57,19 @@ def test_tr_switches_language(monkeypatch):
     ru = i18n.tr("pause")
     i18n.set_language("en")
     assert i18n.tr("pause") != ru
+
+
+def test_current_language_reports_the_active_code(monkeypatch):
+    i18n.set_language("ru")
+    assert i18n.current_language() == "ru"
+    i18n.set_language("en")
+    assert i18n.current_language() == "en"
+
+
+def test_new_strip_label_mentions_percent_in_both_locales():
+    assert "%" in i18n.STRINGS["ru"]["strip_screen"]
+    assert "%" in i18n.STRINGS["en"]["strip_screen"]
+    assert i18n.STRINGS["ru"]["strip_screen"] != i18n.STRINGS["en"]["strip_screen"]
 
 
 def test_set_language_rejects_unknown_and_falls_back_to_en(monkeypatch):

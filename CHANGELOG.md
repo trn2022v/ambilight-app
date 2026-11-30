@@ -4,6 +4,32 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-01
+
+The window is now dark and card-based, and the lamp's front light finally has
+controls of its own.
+
+### Added
+
+- **Front light card.** Brightness (1–100 %) and colour temperature
+  (2700–6500 K) sliders for the lamp's main light. Values apply as you drag,
+  are remembered in `config.json`, and are re-applied when the engine starts.
+  The engine reads them from `front.json` over its live UDP session (new
+  `--front-file` flag; no TCP, which the lamp ignores while UDP is open).
+- **Language switch.** A `РУ | EN` control in the header re-renders every
+  visible string immediately and remembers the choice in `config.json`.
+- **Two-zone option.** Zones are now `1 / 2 / 3` plus the existing custom
+  spinbox (2–4); `zones: 2` is kept exactly and no longer folded into 1 or 3.
+
+### Changed
+
+- **Dark, modern window.** Palette in one place, Segoe UI, rounded cards drawn
+  on a canvas (Lamp, Backlight, Light), generous spacing and an accent colour
+  on sliders and selected radios. The window stays non-resizable and fits a
+  1280×720 screen at 125 % scaling.
+- The strip slider is labelled **"Screen strip, %"** / **«Полоса экрана, %»**
+  instead of the ambiguous "Strip".
+
 ## [1.0.1] - 2026-11-30
 
 The product is now called **Ambilight for Yeelight** in the window title, in the

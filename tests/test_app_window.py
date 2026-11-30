@@ -95,7 +95,7 @@ def test_window_builds_with_imported_zones_2(tmp_path, monkeypatch):
     app.build()
     try:
         assert app.zones_var.get() == 2          # значение не приведено к 1/3
-        assert app.zone_note_var.get() == i18n.tr("zones_custom")
+        assert app.zone_note_var.get() == ""
     finally:
         app.destroy()
 
@@ -145,11 +145,11 @@ def test_zone_note_only_appears_for_custom_zone_counts(tmp_path):
     try:
         assert instance.zone_note_var.get() == ""
 
-        for zones in (1, 3):
+        for zones in (1, 2, 3):
             instance.zones_var.set(zones)
             assert instance.zone_note_var.get() == ""
 
-        for zones in (2, 4):
+        for zones in (4,):
             instance.zones_var.set(zones)
             assert instance.zone_note_var.get() == i18n.tr("zones_custom")
     finally:
@@ -701,4 +701,131 @@ def test_lamp_line_without_ip_is_sensible(tmp_path):
         assert text == i18n.tr("lamp_unknown")
         assert "·" not in text and "—" not in text
     finally:
+        instance.destroy()
+
+
+def test_zone_2_has_its_own_radio_and_is_not_rounded(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10", "zones": 3})
+    try:
+        assert instance._zone_labels[2].cget("text") == i18n.tr("zones_2")
+        instance.zone_radio_2.invoke()
+        instance._flush_save()
+        assert instance.zones_var.get() == 2
+        assert read_config(tmp_path)["zones"] == 2
+        assert instance.zone_note_var.get() == ""
+    finally:
+        instance.destroy()
+
+
+def test_strip_label_names_the_screen_strip_in_percent(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10", "language": "ru"})
+    try:
+        text = instance.top_scale.label_widget.cget("text")
+        assert text == i18n.tr("strip_screen")
+        assert "%" in text
+        assert instance.top_value_var.get().endswith("%")
+    finally:
+        instance.destroy()
+
+
+def test_language_switch_rerenders_and_keeps_unsaved_values(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10", "language": "ru",
+                                   "bright": 40})
+    try:
+        assert instance.language_var.get() == "ru"
+        assert instance.top_scale.label_widget.cget("text") == i18n.tr(
+            "strip_screen")
+
+        instance.bright_var.set(77)          # ещё не записано на диск
+        instance.set_status({"state": "connected"})
+        instance.language_var.set("en")      # trace перерисовывает окно
+
+        assert i18n.current_language() == "en"
+        assert instance.find_button.cget("text") == "Find lamp"
+        assert instance.light_title_label.cget("text") == "Light"
+        assert instance.top_scale.label_widget.cget("text") == "Screen strip, %"
+        assert instance.zone_radio_2.cget("text") == "2 zones"
+        assert "Lamp: 192.168.1.10" in instance.lamp_var.get()
+        assert "Connected over UDP" in instance.status_var.get()
+        assert read_config(tmp_path)["language"] == "en"
+        assert instance.bright_var.get() == 77
+        assert read_config(tmp_path)["bright"] == 77
+
+        instance.language_var.set("ru")
+        assert instance.light_title_label.cget("text") == "Свет"
+        assert read_config(tmp_path)["language"] == "ru"
+    finally:
+        i18n.set_language("en")
+        instance.destroy()
+
+
+def test_language_switch_keeps_front_slider_positions(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10", "language": "ru"})
+    try:
+        instance.front_bright_var.set(23)
+        instance.front_ct_var.set(5200)
+        instance.language_var.set("en")
+        assert instance.front_bright_var.get() == 23
+        assert instance.front_ct_var.get() == 5200
+        assert read_config(tmp_path)["front_bright"] == 23
+        assert read_config(tmp_path)["front_ct"] == 5200
+    finally:
+        i18n.set_language("en")
+        instance.destroy()
+
+
+def test_front_sliders_write_front_json_and_save_config(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    try:
+        assert instance.front_path == tmp_path / "front.json"
+        instance.front_bright_var.set(22)
+        instance.front_ct_var.set(5200)
+        instance._flush_save()
+
+        assert json.loads((tmp_path / "front.json").read_text(encoding="utf-8")) == {
+            "bright": 22, "ct": 5200}
+        config = read_config(tmp_path)
+        assert (config["front_bright"], config["front_ct"]) == (22, 5200)
+        assert instance.front_bright_value_var.get() == "22%"
+        assert instance.front_ct_value_var.get() == "5200 K"
+
+        instance.front_bright_var.set(500)       # clamp
+        instance.front_ct_var.set(1000)
+        instance._flush_save()
+        assert json.loads((tmp_path / "front.json").read_text(encoding="utf-8")) == {
+            "bright": 100, "ct": 2700}
+        assert read_config(tmp_path)["front_bright"] == 100
+        assert read_config(tmp_path)["front_ct"] == 2700
+        assert instance._restart_job is None     # свет не требует рестарта движка
+    finally:
+        instance.destroy()
+
+
+def test_front_json_is_seeded_from_saved_settings_on_launch(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10",
+                                   "front_bright": 33, "front_ct": 4800})
+    try:
+        assert json.loads((tmp_path / "front.json").read_text(encoding="utf-8")) == {
+            "bright": 33, "ct": 4800}
+        assert instance.front_bright_var.get() == 33
+        assert instance.front_ct_var.get() == 4800
+    finally:
+        instance.destroy()
+
+def test_selected_zone_and_language_are_accented(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10", "zones": 1,
+                                   "language": "ru"})
+    try:
+        accent = app_module.PALETTE["accent"]
+        idle = app_module.PALETTE["control"]
+        assert instance.zone_radio_1.cget("bg") == accent
+        assert instance.zone_radio_2.cget("bg") == idle
+        assert instance.language_buttons["ru"].cget("bg") == accent
+        assert instance.language_buttons["en"].cget("bg") == idle
+
+        instance.zone_radio_2.invoke()
+        assert instance.zone_radio_2.cget("bg") == accent
+        assert instance.zone_radio_1.cget("bg") == idle
+    finally:
+        i18n.set_language("en")
         instance.destroy()

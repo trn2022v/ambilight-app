@@ -35,10 +35,113 @@ ACTION_POLL_MS = 200
 RESTART_DELAY_MS = 400
 SAVE_DELAY_MS = 300
 REDISCOVER_AFTER = 30.0
-WINDOW_WIDTH = 380
-WINDOW_HEIGHT = 420
-ZONE_WRAP = WINDOW_WIDTH - 40
+WINDOW_WIDTH = 460
+WINDOW_HEIGHT = 540
+ZONE_WRAP = WINDOW_WIDTH - 96
 ICON_PATH = Path(__file__).resolve().parent.parent / "assets" / "icon.ico"
+
+FONT_FAMILY = "Segoe UI"
+
+# Вся палитра окна — в одном месте: карточки, текст, акцент.
+PALETTE = {
+    "bg": "#101216",
+    "card": "#1b1f26",
+    "border": "#2a303b",
+    "text": "#e8ecf3",
+    "muted": "#98a2b3",
+    "accent": "#ffb020",
+    "accent_dim": "#3b3120",
+    "control": "#232833",
+}
+
+
+def _font(size: int = 9, bold: bool = False):
+    return (FONT_FAMILY, size, "bold" if bold else "normal")
+
+
+def _rounded_points(x1, y1, x2, y2, radius):
+    """Точки скруглённого прямоугольника для ``create_polygon(smooth=True)``."""
+    r = max(0, min(radius, (x2 - x1) // 2, (y2 - y1) // 2))
+    return [
+        x1 + r, y1, x2 - r, y1, x2, y1,
+        x2, y1 + r, x2, y2 - r, x2, y2,
+        x2 - r, y2, x1 + r, y2, x1, y2,
+        x1, y2 - r, x1, y1 + r, x1, y1,
+    ]
+
+
+class Card(tk.Canvas):
+    """Карточка со скруглением: фон рисуется на Canvas, виджеты — в Frame.
+
+    Содержимое живёт в обычном ``tk.Frame`` (``body``), вложенном в Canvas:
+    так карточка выглядит скруглённой, а раскладка остаётся обычной сеткой.
+    """
+
+    def __init__(self, parent, palette=PALETTE, radius=14, pad=10):
+        super().__init__(parent, bg=palette["bg"], highlightthickness=0, bd=0,
+                         width=1, height=1)
+        self._palette = palette
+        self._radius = radius
+        self._pad = pad
+        self.body = tk.Frame(self, bg=palette["card"])
+        self._window = self.create_window(pad, pad, anchor="nw",
+                                          window=self.body)
+        self.body.bind("<Configure>", self._body_changed)
+        self.bind("<Configure>", self._canvas_changed)
+        self.bind("<Map>", lambda _event: self.sync())
+        self.after_idle(self.sync)
+
+    def sync(self) -> None:
+        """Подогнать Canvas под содержимое (первый расчёт — после раскладки)."""
+        try:
+            self.body.update_idletasks()
+            width = self.body.winfo_reqwidth() + 2 * self._pad
+            height = self.body.winfo_reqheight() + 2 * self._pad
+            if int(self.cget("width")) != width:
+                self.configure(width=width)
+            if int(self.cget("height")) != height:
+                self.configure(height=height)
+            self.itemconfigure(self._window,
+                               width=max(1, self.winfo_width() - 2 * self._pad))
+            self._draw()
+        except tk.TclError:
+            pass
+
+    def _body_changed(self, _event=None) -> None:
+        width = self.body.winfo_reqwidth() + 2 * self._pad
+        height = self.body.winfo_reqheight() + 2 * self._pad
+        try:
+            if int(self.cget("width")) != width:
+                self.configure(width=width)
+            if int(self.cget("height")) != height:
+                self.configure(height=height)
+        except tk.TclError:
+            pass
+
+    def _canvas_changed(self, event) -> None:
+        try:
+            self.itemconfigure(self._window,
+                               width=max(1, event.width - 2 * self._pad))
+            self.coords(self._window, self._pad, self._pad)
+        except tk.TclError:
+            pass
+        self._draw()
+
+    def _draw(self) -> None:
+        try:
+            width = self.winfo_width()
+            height = self.winfo_height()
+        except tk.TclError:
+            return
+        if width <= 1 or height <= 1:
+            return
+        self.delete("card")
+        self.create_polygon(
+            _rounded_points(1, 1, width - 1, height - 1, self._radius),
+            smooth=True, splinesteps=24,
+            fill=self._palette["card"], outline=self._palette["border"],
+            width=1, tags="card")
+        self.tag_lower("card")
 
 # Состояния, после которых сохранённый IP может быть протухшим: через
 # REDISCOVER_AFTER секунд окно предлагает найти лампу заново.
@@ -185,6 +288,7 @@ class AmbilightApp:
                  status_path: Path | None = None, *,
                  log_path: Path | None = None,
                  pause_path: Path | None = None,
+                 front_path: Path | None = None,
                  engine_cmd: list[str] | None = None,
                  minimized: bool = False) -> None:
         self.config_path = (Path(config_path) if config_path is not None
@@ -196,6 +300,10 @@ class AmbilightApp:
                          else local_dir / "ambilight.log")
         self.pause_path = (Path(pause_path) if pause_path is not None
                            else local_dir / "pause.flag")
+        # Движок по умолчанию берёт front.json рядом со своим --status;
+        # окно выводит путь так же, чтобы не расходиться.
+        self.front_path = (Path(front_path) if front_path is not None
+                           else paths.front_file_path(self.status_path))
         self.minimized = minimized
         self.settings = _load_settings(self.config_path)
         if self.settings.language:
@@ -207,6 +315,7 @@ class AmbilightApp:
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.title(i18n.tr("app_title"))
+        self.root.configure(bg=PALETTE["bg"])
         self.root.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")
         self.root.resizable(False, False)
         self.root.protocol("WM_DELETE_WINDOW", self.hide)
@@ -224,6 +333,8 @@ class AmbilightApp:
         self._actions_job: str | None = None
         self._save_job: str | None = None
         self._error: str | None = None
+        self._hint_key: str | None = None
+        self._last_status: dict | None = None
         self._zone_labels: dict[int, ttk.Label] = {}
         self._discovering = False
         self.discovery_done = True
@@ -249,170 +360,340 @@ class AmbilightApp:
         self.sat_value_var = tk.StringVar()
         self.top_var = tk.DoubleVar(value=self.settings.top)
         self.top_value_var = tk.StringVar()
+        self.front_bright_var = tk.IntVar(value=self.settings.front_bright)
+        self.front_bright_value_var = tk.StringVar()
+        self.front_ct_var = tk.IntVar(value=self.settings.front_ct)
+        self.front_ct_value_var = tk.StringVar()
         self.mode_var = tk.StringVar(value=self.settings.mode)
         self.fps_var = tk.IntVar(value=self.settings.fps)
         self.min_bright_var = tk.IntVar(value=self.settings.min_bright)
         self.shutdown_var = tk.StringVar()
         self.autostart_var = tk.BooleanVar(value=self.settings.autostart)
+        self.language_var = tk.StringVar(value=i18n.current_language())
         self.manual_var = tk.StringVar()
         self.hint_var = tk.StringVar()
+
+    def _setup_styles(self) -> None:
+        """Тёмные ttk-стили: кнопки, поля, спинбоксы — в палитре окна."""
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure(
+            "Card.TButton", background=PALETTE["control"],
+            foreground=PALETTE["text"], bordercolor=PALETTE["border"],
+            lightcolor=PALETTE["control"], darkcolor=PALETTE["control"],
+            focuscolor=PALETTE["border"], padding=(10, 4))
+        style.map("Card.TButton",
+                  background=[("active", PALETTE["border"])],
+                  foreground=[("disabled", PALETTE["muted"])])
+        style.configure(
+            "Accent.TButton", background=PALETTE["accent"],
+            foreground="#101216", bordercolor=PALETTE["accent"],
+            lightcolor=PALETTE["accent"], darkcolor=PALETTE["accent"],
+            padding=(14, 5), font=_font(9, True))
+        style.map("Accent.TButton",
+                  background=[("active", "#ffc247")])
+        style.configure(
+            "Accent.Horizontal.TScale", background=PALETTE["accent"],
+            troughcolor=PALETTE["control"],
+            bordercolor=PALETTE["card"],
+            lightcolor=PALETTE["accent"],
+            darkcolor=PALETTE["accent"])
+        for name, base in (("Dark.TCombobox", "TCombobox"),
+                           ("Dark.TSpinbox", "TSpinbox"),
+                           ("Dark.TEntry", "TEntry")):
+            try:
+                style.configure(
+                    name, fieldbackground=PALETTE["control"],
+                    background=PALETTE["control"],
+                    foreground=PALETTE["text"],
+                    arrowcolor=PALETTE["text"],
+                    bordercolor=PALETTE["border"],
+                    lightcolor=PALETTE["control"],
+                    darkcolor=PALETTE["control"],
+                    insertcolor=PALETTE["text"])
+            except tk.TclError:
+                style.configure(base, fieldbackground=PALETTE["control"],
+                                foreground=PALETTE["text"])
+        style.map("Dark.TCombobox",
+                  fieldbackground=[("readonly", PALETTE["control"])],
+                  foreground=[("readonly", PALETTE["text"])])
+
+    def _label(self, parent, text=None, variable=None, *, size=9, bold=False,
+               fg=None, wraplength=0, **kw):
+        """Подпись в палитре карточки; фон наследуется от родителя."""
+        return tk.Label(
+            parent, text=text, textvariable=variable,
+            bg=parent.cget("bg"), fg=fg or PALETTE["text"],
+            font=_font(size, bold), anchor="w", justify="left",
+            wraplength=wraplength, **kw)
+
+    def _card_title(self, body, text: str):
+        title = self._label(body, text, size=10, bold=True)
+        title.grid(row=0, column=0, columnspan=3, sticky="w",
+                   pady=(0, 6))
+        return title
+
+    def _build_widgets(self) -> None:
         self._shutdown_to_text = {
             "all": i18n.tr("shutdown_all"),
             "rear": i18n.tr("shutdown_rear"),
         }
-        self._text_to_shutdown = {text: value
-                                  for value, text in self._shutdown_to_text.items()}
+        self._text_to_shutdown = {
+            text: value for value, text in self._shutdown_to_text.items()}
 
-    def _build_widgets(self) -> None:
-        outer = ttk.Frame(self.root, padding=10)
-        outer.grid(row=0, column=0, sticky="nsew")
+        self.outer = tk.Frame(self.root, bg=PALETTE["bg"])
+        self.outer.grid(row=0, column=0, sticky="nsew", padx=14, pady=8)
+        self.outer.columnconfigure(0, weight=1)
         self.root.columnconfigure(0, weight=1)
 
-        lamp = ttk.Frame(outer)
-        lamp.grid(row=0, column=0, sticky="ew")
-        lamp.columnconfigure(0, weight=1)
-        ttk.Label(lamp, textvariable=self.lamp_var, anchor="w").grid(
-            row=0, column=0, sticky="ew")
-        self.find_button = ttk.Button(lamp, text=i18n.tr("find"),
-                                      command=self.start_discovery)
-        self.find_button.grid(row=0, column=1, padx=(6, 0))
-
-        self.manual_frame = ttk.Frame(outer)
-        ttk.Label(self.manual_frame, text=i18n.tr("manual_ip")).grid(
+        header = tk.Frame(self.outer, bg=PALETTE["bg"])
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        header.columnconfigure(0, weight=1)
+        self._label(header, i18n.tr("app_title"), size=15, bold=True).grid(
             row=0, column=0, sticky="w")
-        self.manual_entry = ttk.Entry(self.manual_frame, textvariable=self.manual_var,
-                                      width=16)
-        self.manual_entry.grid(row=0, column=1, sticky="ew", padx=(4, 4))
-        self.manual_frame.columnconfigure(1, weight=1)
-        self.manual_entry.bind("<Return>", lambda _event: self._submit_manual_ip())
-        ttk.Button(self.manual_frame, text="OK",
-                   command=self._submit_manual_ip).grid(row=0, column=2)
+        languages = tk.Frame(header, bg=PALETTE["bg"])
+        languages.grid(row=0, column=1, sticky="e")
+        self.language_buttons = {}
+        for code in ("ru", "en"):
+            button = tk.Radiobutton(
+                languages, text=i18n.tr("language_" + code),
+                variable=self.language_var, value=code, indicatoron=False,
+                bd=0, relief="flat", highlightthickness=0, cursor="hand2",
+                font=_font(9, True), padx=9, pady=2)
+            button.pack(side="left", padx=(4, 0))
+            self.language_buttons[code] = button
+        self._paint_language_buttons()
 
-        self.hint_label = ttk.Label(outer, textvariable=self.hint_var,
-                                    wraplength=WINDOW_WIDTH - 30)
-        self.hint_label.grid(row=2, column=0, sticky="ew", pady=(4, 0))
-        self.hint_var.trace_add("write", self._hint_changed)
-
-        status = ttk.Frame(outer)
-        status.grid(row=3, column=0, sticky="ew", pady=(4, 4))
-        status.columnconfigure(0, weight=1)
-        ttk.Label(status, textvariable=self.status_var, anchor="w").grid(
-            row=0, column=0, sticky="ew")
-        self.restart_button = ttk.Button(status, text=i18n.tr("restart"),
-                                         command=self._restart_engine_now)
+        # --- карточка «Лампа» ---
+        self.lamp_card = Card(self.outer)
+        self.lamp_card.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        lamp = self.lamp_card.body
+        lamp.columnconfigure(0, weight=1)
+        self._card_title(lamp, i18n.tr("lamp_card"))
+        lamp_row = tk.Frame(lamp, bg=PALETTE["card"])
+        lamp_row.grid(row=1, column=0, sticky="ew")
+        lamp_row.columnconfigure(0, weight=1)
+        self._label(lamp_row, variable=self.lamp_var, size=10, bold=True).grid(
+            row=0, column=0, sticky="w")
+        self.find_button = ttk.Button(
+            lamp_row, text=i18n.tr("find"), style="Card.TButton",
+            command=self.start_discovery)
+        self.find_button.grid(row=0, column=1, padx=(8, 0))
+        status_row = tk.Frame(lamp, bg=PALETTE["card"])
+        status_row.grid(row=2, column=0, sticky="ew", pady=(2, 0))
+        status_row.columnconfigure(0, weight=1)
+        self._label(status_row, variable=self.status_var, fg=PALETTE["muted"]
+                    ).grid(row=0, column=0, sticky="w")
+        self.restart_button = ttk.Button(
+            status_row, text=i18n.tr("restart"), style="Card.TButton",
+            command=self._restart_engine_now)
         self.restart_button.grid(row=0, column=1)
         self.restart_button.grid_remove()
 
-        zones = ttk.Frame(outer)
-        zones.grid(row=4, column=0, sticky="ew", pady=(0, 6))
-        zones.columnconfigure(0, weight=1)
-        ttk.Label(zones, text=i18n.tr("zones")).grid(row=0, column=0, sticky="w")
-        self.zone_radio_1 = self._zone_radio(
-            zones, 1, i18n.tr("zones_1"), 1)
-        self.zone_radio_3 = self._zone_radio(
-            zones, 2, i18n.tr("zones_3"), 3)
-        ttk.Label(zones, textvariable=self.zone_note_var,
-                  wraplength=WINDOW_WIDTH - 30).grid(
-            row=3, column=0, sticky="w", pady=(2, 0))
+        self.manual_frame = tk.Frame(lamp, bg=PALETTE["card"])
+        self._label(self.manual_frame, i18n.tr("manual_ip")).grid(
+            row=0, column=0, sticky="w")
+        self.manual_entry = tk.Entry(
+            self.manual_frame, textvariable=self.manual_var, width=16,
+            bg=PALETTE["control"], fg=PALETTE["text"],
+            insertbackground=PALETTE["text"], relief="flat",
+            highlightthickness=1, highlightbackground=PALETTE["border"],
+            highlightcolor=PALETTE["accent"], font=_font(9))
+        self.manual_entry.grid(row=0, column=1, sticky="ew", padx=(6, 6))
+        self.manual_frame.columnconfigure(1, weight=1)
+        self.manual_entry.bind("<Return>", lambda _event: self._submit_manual_ip())
+        ttk.Button(self.manual_frame, text="OK", style="Card.TButton",
+                   command=self._submit_manual_ip).grid(row=0, column=2)
 
-        scales = ttk.Frame(outer)
-        scales.grid(row=5, column=0, sticky="ew")
+        # --- карточка «Подсветка» ---
+        self.backlight_card = Card(self.outer)
+        self.backlight_card.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        backlight = self.backlight_card.body
+        backlight.columnconfigure(1, weight=1)
+        self._card_title(backlight, i18n.tr("backlight"))
         self.bright_scale = self._scale_row(
-            scales, 0, i18n.tr("brightness"), self.bright_var, 0, 100, 1,
+            backlight, 1, i18n.tr("brightness"), self.bright_var, 0, 100,
             self.bright_value_var)
         self.sat_scale = self._scale_row(
-            scales, 1, i18n.tr("saturation"), self.sat_var, 1.0, 2.5, 0.1,
+            backlight, 2, i18n.tr("saturation"), self.sat_var, 1.0, 2.5,
             self.sat_value_var)
         self.top_scale = self._scale_row(
-            scales, 2, i18n.tr("strip"), self.top_var, 0.05, 1.0, 0.01,
+            backlight, 3, i18n.tr("strip_screen"), self.top_var, 0.05, 1.0,
             self.top_value_var)
 
-        self.advanced_button = ttk.Button(
-            outer, text="▸ " + i18n.tr("advanced"), command=self.toggle_advanced)
-        self.advanced_button.grid(row=6, column=0, sticky="w", pady=(6, 2))
+        zones = tk.Frame(backlight, bg=PALETTE["card"])
+        zones.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(2, 0))
+        zones.columnconfigure(0, weight=1)
+        self._label(zones, i18n.tr("zones"), fg=PALETTE["muted"]).grid(
+            row=0, column=0, sticky="w", padx=(0, 8))
+        self.zone_radio_1 = self._zone_radio(
+            zones, 0, i18n.tr("zones_1"), 1, column=1)
+        self.zone_radio_2 = self._zone_radio(
+            zones, 0, i18n.tr("zones_2"), 2, column=2)
+        self.zone_radio_3 = self._zone_radio(
+            zones, 0, i18n.tr("zones_3"), 3, column=3)
+        self._label(zones, variable=self.zone_note_var,
+                    fg=PALETTE["muted"], size=8,
+                    wraplength=ZONE_WRAP).grid(
+            row=1, column=0, columnspan=4, sticky="w", pady=(0, 0))
 
-        self.advanced_frame = ttk.Frame(outer)
-        self.advanced_frame.grid(row=7, column=0, sticky="ew")
+        self.advanced_button = ttk.Button(
+            backlight, style="Card.TButton",
+            text=("▾ " if self._advanced_visible else "▸ ") + i18n.tr("advanced"),
+            command=self.toggle_advanced)
+        self.advanced_button.grid(row=5, column=0, columnspan=3, sticky="w",
+                                  pady=(2, 0))
+
+        self.advanced_frame = tk.Frame(backlight, bg=PALETTE["card"])
+        self.advanced_frame.grid(row=6, column=0, columnspan=3, sticky="ew",
+                                 pady=(2, 0))
         self.mode_combo = self._combo(
             self.advanced_frame, 0, 0, i18n.tr("mode"), self.mode_var,
             ("top", "average", "edge"), 8)
-        ttk.Label(self.advanced_frame, text=i18n.tr("zones")).grid(
-            row=0, column=2, sticky="w", padx=(8, 2))
+        self._label(self.advanced_frame, i18n.tr("zones")).grid(
+            row=0, column=2, sticky="w", padx=(10, 4))
         self.zones_spin = ttk.Spinbox(
-            self.advanced_frame, from_=1, to=4, width=4,
-            textvariable=self.zones_var)
+            self.advanced_frame, from_=2, to=4, width=4,
+            textvariable=self.zones_var, style="Dark.TSpinbox")
         self.zones_spin.grid(row=0, column=3, sticky="w")
-        ttk.Label(self.advanced_frame, text=i18n.tr("fps")).grid(
-            row=0, column=4, sticky="w", padx=(8, 2))
+        self._label(self.advanced_frame, i18n.tr("fps")).grid(
+            row=0, column=4, sticky="w", padx=(10, 4))
         self.fps_spin = ttk.Spinbox(
             self.advanced_frame, from_=5, to=60, width=4,
-            textvariable=self.fps_var)
+            textvariable=self.fps_var, style="Dark.TSpinbox")
         self.fps_spin.grid(row=0, column=5, sticky="w")
 
-        ttk.Label(self.advanced_frame, text=i18n.tr("min_bright")).grid(
-            row=1, column=0, sticky="w", pady=(4, 0))
+        self._label(self.advanced_frame, i18n.tr("min_bright")).grid(
+            row=1, column=0, sticky="w", pady=(2, 0))
         self.min_bright_spin = ttk.Spinbox(
             self.advanced_frame, from_=0, to=50, width=4,
-            textvariable=self.min_bright_var)
-        self.min_bright_spin.grid(row=1, column=1, sticky="w", pady=(4, 0))
-        ttk.Label(self.advanced_frame, text=i18n.tr("shutdown")).grid(
-            row=1, column=2, columnspan=2, sticky="w", pady=(4, 0))
+            textvariable=self.min_bright_var, style="Dark.TSpinbox")
+        self.min_bright_spin.grid(row=1, column=1, sticky="w", pady=(2, 0))
+        self._label(self.advanced_frame, i18n.tr("shutdown")).grid(
+            row=1, column=2, columnspan=2, sticky="w", pady=(6, 0),
+            padx=(10, 0))
         self.shutdown_combo = ttk.Combobox(
             self.advanced_frame, textvariable=self.shutdown_var,
             values=(self._shutdown_to_text["all"],
                     self._shutdown_to_text["rear"]),
-            state="readonly", width=15)
+            state="readonly", width=14, style="Dark.TCombobox")
         self.shutdown_combo.grid(row=1, column=4, columnspan=2, sticky="w",
-                                 pady=(4, 0))
-        self.advanced_frame.grid_remove()
+                                 pady=(2, 0))
+        self.shutdown_var.set(self._shutdown_to_text.get(
+            self.settings.shutdown, self._shutdown_to_text["rear"]))
+        if not self._advanced_visible:
+            self.advanced_frame.grid_remove()
         self._bind_advanced()
 
-        bottom = ttk.Frame(outer)
-        bottom.grid(row=8, column=0, sticky="ew", pady=(8, 0))
-        self.pause_button = ttk.Button(bottom, command=self.toggle_pause)
+        # --- карточка «Свет» ---
+        self.light_card = Card(self.outer)
+        self.light_card.grid(row=3, column=0, sticky="ew", pady=(0, 6))
+        light = self.light_card.body
+        light.columnconfigure(1, weight=1)
+        self.light_title_label = self._card_title(light, i18n.tr("light"))
+        self.front_bright_scale = self._scale_row(
+            light, 1, i18n.tr("front_brightness"), self.front_bright_var,
+            1, 100, self.front_bright_value_var,
+            command=self._on_front_change)
+        self.front_ct_scale = self._scale_row(
+            light, 2, i18n.tr("front_temperature"), self.front_ct_var,
+            2700, 6500, self.front_ct_value_var,
+            command=self._on_front_change)
+
+        self.hint_label = self._label(
+            self.outer, variable=self.hint_var, fg=PALETTE["muted"],
+            size=8, wraplength=WINDOW_WIDTH - 64)
+        self.hint_label.grid(row=4, column=0, sticky="ew", pady=(0, 6))
+        self.hint_label.grid_remove()
+
+        bottom = tk.Frame(self.outer, bg=PALETTE["bg"])
+        bottom.grid(row=5, column=0, sticky="ew", pady=(2, 0))
+        self.pause_button = ttk.Button(bottom, style="Accent.TButton",
+                                       command=self.toggle_pause)
         self.pause_button.grid(row=0, column=0)
-        self.autostart_check = ttk.Checkbutton(
+        self.autostart_check = tk.Checkbutton(
             bottom, text=i18n.tr("autostart"), variable=self.autostart_var,
-            command=self._on_autostart)
-        self.autostart_check.grid(row=0, column=1, padx=(10, 0), sticky="w")
+            command=self._on_autostart, bg=PALETTE["bg"],
+            fg=PALETTE["text"], activebackground=PALETTE["bg"],
+            activeforeground=PALETTE["text"], selectcolor=PALETTE["control"],
+            highlightthickness=0, bd=0, font=_font(9))
+        self.autostart_check.grid(row=0, column=1, padx=(12, 0), sticky="w")
 
-    def _zone_radio(self, parent, row: int, text: str, value: int):
-        """Радиокнопка зон: текст в обёртке, чтобы не уезжал за край.
+    def _paint_choice(self, widget, selected: bool) -> None:
+        """Пилюля-переключатель: выбранная — акцентная с тёмным текстом."""
+        if selected:
+            widget.configure(bg=PALETTE["accent"], fg="#101216",
+                             activebackground="#ffc247",
+                             activeforeground="#101216",
+                             selectcolor=PALETTE["accent"])
+        else:
+            widget.configure(bg=PALETTE["control"], fg=PALETTE["text"],
+                             activebackground=PALETTE["border"],
+                             activeforeground=PALETTE["text"],
+                             selectcolor=PALETTE["control"])
 
-        У ``ttk.Radiobutton`` в Tk 8.6 нет ``wraplength``, поэтому сама
-        кнопка — только кружок, а подпись — отдельный ``ttk.Label`` с
-        переносом; клик по подписи выбирает значение.
+    def _paint_language_buttons(self) -> None:
+        current = self.language_var.get()
+        for code, button in self.language_buttons.items():
+            self._paint_choice(button, code == current)
+
+    def _paint_zone_radios(self) -> None:
+        selected = self._int_value(self.zones_var, self.settings.zones)
+        for value, radio in self._zone_labels.items():
+            self._paint_choice(radio, value == selected)
+
+    def _zone_radio(self, parent, row: int, text: str, value: int,
+                    column: int = 0):
+        """Радиокнопка зон: подпись с переносом, акцент на выбранной.
+
+        ``indicatoron=False`` даёт целую пилюлю: на тёмном фоне кружок
+        сливался бы с остальными, а заливка акцентом видна сразу.
         """
-        radio = ttk.Radiobutton(parent, value=value, variable=self.zones_var)
-        radio.grid(row=row, column=0, sticky="nw", pady=(2, 0))
-        label = ttk.Label(parent, text=text, wraplength=ZONE_WRAP,
-                          justify="left")
-        label.grid(row=row, column=0, sticky="w", padx=(22, 0), pady=(2, 0))
-        label.bind("<Button-1>", lambda _event, v=value: self.zones_var.set(v))
-        self._zone_labels[value] = label
+        radio = tk.Radiobutton(
+            parent, text=text, value=value, variable=self.zones_var,
+            indicatoron=False, wraplength=ZONE_WRAP, justify="left",
+            anchor="w", bd=0, relief="flat", highlightthickness=0,
+            font=_font(9), cursor="hand2", padx=8, pady=2)
+        radio.grid(row=row, column=column, sticky="w", pady=(1, 0),
+                   padx=(0, 6))
+        self._zone_labels[value] = radio
+        self._paint_choice(radio, value == self._int_value(
+            self.zones_var, self.settings.zones))
         return radio
 
     def _scale_row(self, parent, row: int, label: str, variable,
-                   low: float, high: float, step: float,
-                   value_var: tk.StringVar):
-        ttk.Label(parent, text=label, width=13, anchor="w").grid(
-            row=row, column=0, sticky="w")
-        scale = tk.Scale(parent, orient=tk.HORIZONTAL, from_=low, to=high,
-                         resolution=step, showvalue=False, length=150,
-                         highlightthickness=0, borderwidth=0,
-                         variable=variable, command=self._on_change)
-        scale.grid(row=row, column=1, sticky="ew", padx=(4, 6))
-        ttk.Label(parent, textvariable=value_var, width=6, anchor="e").grid(
-            row=row, column=2, sticky="e")
-        parent.columnconfigure(1, weight=1)
+                   low: float, high: float,
+                   value_var: tk.StringVar, command=None):
+        """Ползунок с подписью и значением.
+
+        ``ttk.Scale`` непрерывный: шаг настройки не задаётся, а значения
+        округляются при сборе настроек (1 знак у насыщенности, 2 у полосы).
+        """
+        label_widget = self._label(parent, label, width=17)
+        label_widget.grid(row=row, column=0, sticky="w", pady=(0, 0))
+        scale = ttk.Scale(parent, orient=tk.HORIZONTAL, from_=low, to=high,
+                          length=150, variable=variable,
+                          style="Accent.Horizontal.TScale",
+                          command=command or self._on_change)
+        scale.grid(row=row, column=1, sticky="ew", padx=(4, 8), pady=(0, 0))
+        value_widget = self._label(parent, variable=value_var, width=7,
+                                  fg=PALETTE["muted"])
+        value_widget.grid(row=row, column=2, sticky="e", pady=(0, 0))
+        # тестам и перерисовке нужна сама подпись, а не только ползунок
+        scale.label_widget = label_widget
+        scale.value_widget = value_widget
         return scale
 
     def _combo(self, parent, row: int, column: int, label: str, variable,
                values, width: int):
-        ttk.Label(parent, text=label).grid(row=row, column=column, sticky="w")
+        self._label(parent, label).grid(row=row, column=column, sticky="w")
         combo = ttk.Combobox(parent, textvariable=variable, values=values,
-                             state="readonly", width=width)
-        combo.grid(row=row, column=column + 1, sticky="w", padx=(2, 0))
+                             state="readonly", width=width,
+                             style="Dark.TCombobox")
+        combo.grid(row=row, column=column + 1, sticky="w", padx=(4, 0))
         return combo
 
     def _bind_advanced(self) -> None:
@@ -428,12 +709,18 @@ class AmbilightApp:
             return
         self._sync_autostart()
         self._make_vars()
+        self._setup_styles()
         self._build_widgets()
         self.apply(self.settings)
         for variable in (self.zones_var, self.bright_var, self.sat_var,
                          self.top_var, self.mode_var, self.fps_var,
                          self.min_bright_var, self.shutdown_var):
             variable.trace_add("write", self._on_change)
+        for variable in (self.front_bright_var, self.front_ct_var):
+            variable.trace_add("write", self._on_front_change)
+        self.hint_var.trace_add("write", self._hint_changed)
+        self.language_var.trace_add("write", self._on_language_change)
+        self._write_front_file()
         self._built = True
 
     # --- настройки -------------------------------------------------------
@@ -453,6 +740,8 @@ class AmbilightApp:
             self.mode_var.set(settings.mode)
             self.fps_var.set(settings.fps)
             self.min_bright_var.set(settings.min_bright)
+            self.front_bright_var.set(settings.front_bright)
+            self.front_ct_var.set(settings.front_ct)
             self.shutdown_var.set(self._shutdown_to_text.get(
                 settings.shutdown, self._shutdown_to_text["rear"]))
             self.autostart_var.set(settings.autostart)
@@ -481,8 +770,9 @@ class AmbilightApp:
         data.update(
             zones=self._int_value(self.zones_var, self.settings.zones),
             bright=self._int_value(self.bright_var, self.settings.bright),
-            saturation=self._float_value(self.sat_var, self.settings.saturation),
-            top=self._float_value(self.top_var, self.settings.top),
+            saturation=round(self._float_value(
+                self.sat_var, self.settings.saturation), 1),
+            top=round(self._float_value(self.top_var, self.settings.top), 2),
             mode=self.mode_var.get() or self.settings.mode,
             fps=self._int_value(self.fps_var, self.settings.fps),
             min_bright=self._int_value(self.min_bright_var,
@@ -490,6 +780,10 @@ class AmbilightApp:
             shutdown=self._text_to_shutdown.get(self.shutdown_var.get(),
                                                 self.settings.shutdown),
             autostart=bool(self.autostart_var.get()),
+            front_bright=self._int_value(self.front_bright_var,
+                                         self.settings.front_bright),
+            front_ct=self._int_value(self.front_ct_var, self.settings.front_ct),
+            language=self.language_var.get() or self.settings.language,
         )
         return Settings.from_dict(data)
 
@@ -527,22 +821,131 @@ class AmbilightApp:
         if self.supervisor.is_running():
             self._schedule_restart()
 
+    def _write_front_file(self) -> None:
+        """Записать яркость/температуру переднего света для движка.
+
+        Движок читает ``front.json`` раз в 200 мс, поэтому файл пишется
+        сразу при движении слайдера, а не отложенной записью конфига:
+        иначе свет отставал бы на 300 мс и больше.
+        """
+        settings = self.settings.clamp()
+        try:
+            paths.save_front(self.front_path, settings.front_bright,
+                             settings.front_ct)
+        except OSError as exc:
+            self._set_error(str(exc))
+
+    def _on_front_change(self, *_args) -> None:
+        """Слайдеры карточки «Свет»: файл движку + конфиг без перезапуска."""
+        if self._building or self._quitting or not self._built:
+            return
+        self._clear_error()
+        self.settings = self._collect_settings().clamp()
+        self._refresh_value_labels()
+        self._write_front_file()
+        self._schedule_save()
+
+    def _on_language_change(self, *_args) -> None:
+        if self._building or self._quitting or not self._built:
+            return
+        self._apply_language(self.language_var.get())
+
+    def _apply_language(self, code: str) -> None:
+        """Сменить язык: строки, заголовок, трей и ``language`` в конфиге.
+
+        Значения слайдеров не перезаписываются — меняется только текст,
+        поэтому несохранённое положение остаётся на месте. Конфиг пишется
+        сразу: язык не должен зависеть от того, дожил ли таймер сохранения.
+        """
+        code = code if code in ("ru", "en") else "en"
+        if code == i18n.current_language():
+            return
+        i18n.set_language(code)
+        self.settings = Settings.from_dict(
+            {**self.settings.to_dict(), "language": code})
+        self._rebuild_widgets()
+        try:
+            self.root.title(i18n.tr("app_title"))
+        except tk.TclError:
+            pass
+        self._save()
+        self._refresh_tray()
+
+    def _refresh_tray(self) -> None:
+        """Пересобрать меню трея на новом языке (если трей есть)."""
+        if self._tray_icon is None:
+            return
+        self._stop_tray()
+        if not self._start_tray():
+            self._fallback_without_tray()
+
+    def _rebuild_widgets(self) -> None:
+        """Перерисовать окно на новом языке, не трогая значения и фокус."""
+        manual = self.manual_frame.winfo_manager() == "grid"
+        advanced = self._advanced_visible
+        hint = self.hint_var.get()
+        finding = "disabled" in self.find_button.state()
+        rediscover = str(self.find_button.cget("default")) == "active"
+        restart = bool(self.restart_button.winfo_manager())
+        self._building = True
+        try:
+            self.outer.destroy()
+            self._zone_labels = {}
+            self._build_widgets()
+            self.lamp_var.set(_lamp_line(self.settings.ip.strip(),
+                                         self.settings.device_model))
+            if self._discovering:
+                self.status_var.set("● " + i18n.tr("searching"))
+            elif self._error is not None:
+                self.status_var.set(self._error)
+            elif self._last_status is not None:
+                self.set_status(self._last_status)
+            self._refresh_zone_note()
+            self._refresh_value_labels()
+            self._update_pause_ui()
+            if manual:
+                self._show_manual_entry()
+            if self._hint_key:
+                self._set_hint(self._hint_key)
+            else:
+                self.hint_var.set(hint)      # trace вернёт подсказку на место
+            if finding:
+                self.find_button.state(["disabled"])
+            if rediscover:
+                self.find_button.configure(default="active")
+            if restart:
+                self.restart_button.grid()
+            if advanced:
+                self.advanced_frame.grid()
+                self.advanced_button.configure(
+                    text="▾ " + i18n.tr("advanced"))
+        finally:
+            self._building = False
+        self._fit_size()
+
     def _refresh_zone_note(self) -> None:
         zones = self._int_value(self.zones_var, self.settings.zones)
         note_settings = Settings.from_dict(
             {**self.settings.to_dict(), "zones": zones})
         key = note_settings.zones_label()
-        # Для 1 и 3 текст уже стоит в самой радиокнопке — второй раз не пишем;
+        # Для 1–3 текст уже стоит в самой радиокнопке — второй раз не пишем;
         # заметка нужна только для импортированного «своего» числа зон.
         self.zone_note_var.set(i18n.tr(key) if key == "zones_custom" else "")
+        if self._zone_labels:
+            self._paint_zone_radios()
 
     def _refresh_value_labels(self) -> None:
         bright = self._int_value(self.bright_var, self.settings.bright)
         saturation = self._float_value(self.sat_var, self.settings.saturation)
         top = self._float_value(self.top_var, self.settings.top)
+        front_bright = self._int_value(self.front_bright_var,
+                                       self.settings.front_bright)
+        front_ct = self._int_value(self.front_ct_var, self.settings.front_ct)
         self.bright_value_var.set(f"{bright}%")
         self.sat_value_var.set(f"{saturation:.1f}")
         self.top_value_var.set(f"{round(top * 100)}%")
+        self.front_bright_value_var.set(f"{front_bright}%")
+        self.front_ct_value_var.set(f"{front_ct} K")
 
     def _hint_changed(self, *_args) -> None:
         if self._quitting:
@@ -552,6 +955,11 @@ class AmbilightApp:
         else:
             self.hint_label.grid_remove()
         self._fit_size()
+
+    def _set_hint(self, key: str | None = None, text: str = "") -> None:
+        """Подсказка с запоминанием ключа: при смене языка она переводится."""
+        self._hint_key = key
+        self.hint_var.set(i18n.tr(key) if key else text)
 
     def _set_error(self, text: str) -> None:
         """Показать текст ошибки, переживающий следующий опрос статуса."""
@@ -726,6 +1134,8 @@ class AmbilightApp:
 
     def set_status(self, data: dict | None) -> None:
         """Строка статуса по словарю супервизора; чужие состояния — как есть."""
+        if isinstance(data, dict):
+            self._last_status = dict(data)
         state = data.get("state") if isinstance(data, dict) else None
         if isinstance(state, str) and state:
             key = STATUS_KEYS.get(state)
@@ -750,7 +1160,7 @@ class AmbilightApp:
             self._bad_since = None
             if self._rediscovery_offered:
                 self._rediscovery_offered = False
-                self.hint_var.set("")
+                self._set_hint(None)
                 try:
                     self.find_button.configure(default="normal")
                 except tk.TclError:
@@ -765,7 +1175,7 @@ class AmbilightApp:
 
     def _offer_rediscovery(self) -> None:
         self._rediscovery_offered = True
-        self.hint_var.set(i18n.tr("lan_hint"))
+        self._set_hint("lan_hint")
         self._fit_size()
         try:
             # без focus_set(): он выдёргивал курсор из поля ручного IP
@@ -805,7 +1215,7 @@ class AmbilightApp:
         self._rediscovery_offered = False
         self.find_button.configure(default="normal")
         self.find_button.state(["disabled"])
-        self.hint_var.set("")
+        self._set_hint(None)
         self.status_var.set("● " + i18n.tr("searching"))
         threading.Thread(target=self._discover_worker, daemon=True,
                          name="ambilight-discovery").start()
@@ -840,18 +1250,18 @@ class AmbilightApp:
                 return
             if not lamps:
                 self.status_var.set("● " + i18n.tr("not_found"))
-                self.hint_var.set(i18n.tr("lan_hint"))
+                self._set_hint("lan_hint")
                 self._show_manual_entry()
             elif len(lamps) == 1:
                 self._use_lamp(lamps[0])
             else:
-                self.hint_var.set(i18n.tr("found_many"))
+                self._set_hint("found_many")
                 self._show_lamp_list(lamps)
         finally:
             self._fit_size()
 
     def _show_manual_entry(self) -> None:
-        self.manual_frame.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        self.manual_frame.grid(row=3, column=0, sticky="ew", pady=(2, 0))
         self._fit_size()
 
     def _use_lamp(self, lamp: discover.Lamp) -> None:
@@ -866,7 +1276,7 @@ class AmbilightApp:
         self.find_button.configure(default="normal")
         self.lamp_var.set(_lamp_line(lamp.ip, lamp.model))
         self.manual_var.set(lamp.ip)
-        self.hint_var.set("")
+        self._set_hint(None)
         self.manual_frame.grid_remove()
         self._save()
         if self.supervisor.is_running():
@@ -887,7 +1297,7 @@ class AmbilightApp:
             return
         self._use_lamp(lamp)
         if not lamp.model.startswith("lamp"):
-            self.hint_var.set(i18n.tr("non_lamp_warning"))
+            self._set_hint("non_lamp_warning")
 
     def _show_lamp_list(self, lamps: list[discover.Lamp]) -> None:
         top = tk.Toplevel(self.root)
@@ -1058,6 +1468,10 @@ class AmbilightApp:
         if self._quitting or self.root.state() == "withdrawn":
             return
         try:
+            for name in ("lamp_card", "backlight_card", "light_card"):
+                card = getattr(self, name, None)
+                if card is not None:
+                    card.sync()
             self.root.update_idletasks()
             width = max(WINDOW_WIDTH, self.root.winfo_reqwidth())
             height = max(WINDOW_HEIGHT, self.root.winfo_reqheight())
