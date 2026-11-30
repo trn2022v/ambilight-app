@@ -1,8 +1,12 @@
 """Окно настроек и трей: значения из конфига, статус, автозапуск, пауза."""
 
 import json
+import socket
+import sys
+import threading
 import time
 import tkinter as tk
+import types
 
 import pytest
 
@@ -43,6 +47,31 @@ def make_app(tmp_path, cfg=None, **kwargs):
 
 def read_config(tmp_path):
     return json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+
+
+class FakeSupervisor:
+    """Супервизор без процессов: только запоминает stop/restart."""
+
+    def __init__(self):
+        self.stopped = False
+
+    def is_running(self):
+        return False
+
+    def stop(self):
+        self.stopped = True
+
+    def status(self):
+        return {"state": "stopped"}
+
+
+def wait_until(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return False
 
 
 def test_window_builds_with_imported_zones_2(tmp_path, monkeypatch):
@@ -194,5 +223,282 @@ def test_first_run_without_lamps_offers_manual_ip(tmp_path, monkeypatch):
         assert instance.manual_frame.winfo_manager() == "grid"
         assert i18n.tr("lan_hint") in instance.hint_var.get()
         assert "ip" not in read_config(tmp_path) or not read_config(tmp_path)["ip"]
+    finally:
+        instance.destroy()
+
+
+def test_tray_failure_makes_close_exit_and_ignores_minimized(tmp_path, monkeypatch):
+    instance = app_module.AmbilightApp(
+        tmp_path / "config.json", tmp_path / "status.json", minimized=True)
+    fake = FakeSupervisor()
+    instance.supervisor = fake
+    monkeypatch.setattr(instance, "_start_tray", lambda: False)
+    monkeypatch.setattr(instance, "_start_engine", lambda: None)
+    monkeypatch.setattr(instance.root, "mainloop", lambda: None)
+    try:
+        instance.build()
+        instance.run()
+        instance.root.update_idletasks()
+
+        assert instance.minimized is False
+        assert instance.root.state() != "withdrawn"
+
+        # Крестик теперь выходит, а не прячет окно в несуществующий трей.
+        name = instance.root.protocol("WM_DELETE_WINDOW")
+        instance.root.tk.call(name)
+        assert fake.stopped is True
+        assert instance._jobs == set()
+    finally:
+        instance.destroy()
+
+
+def test_exit_action_stops_engine_before_destroying_window(tmp_path, monkeypatch):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    fake = FakeSupervisor()
+    instance.supervisor = fake
+    events = []
+    original_destroy = instance.root.destroy
+
+    def destroy():
+        events.append(("destroy", fake.stopped))
+        original_destroy()
+
+    monkeypatch.setattr(instance.root, "destroy", destroy)
+    try:
+        instance._actions.put("exit")
+        instance._drain_actions()
+
+        assert fake.stopped is True
+        assert ("destroy", True) in events
+        assert instance._jobs == set()
+    finally:
+        instance.destroy()
+
+
+def test_hide_then_show_keeps_window_alive(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    try:
+        instance.show()
+        instance.root.update_idletasks()
+        assert instance.root.state() == "normal"
+
+        instance.hide()
+        instance.root.update_idletasks()
+        assert instance.root.state() == "withdrawn"
+
+        instance.show()
+        instance.root.update_idletasks()
+        assert instance.root.state() == "normal"
+    finally:
+        instance.destroy()
+
+
+def test_restart_runs_off_the_ui_thread_and_coalesces(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    release = threading.Event()
+
+    class SlowSupervisor:
+        def __init__(self):
+            self.calls = 0
+            self.started = threading.Event()
+            self.threads = []
+
+        def is_running(self):
+            return True
+
+        def restart(self):
+            self.calls += 1
+            self.threads.append(threading.current_thread().name)
+            self.started.set()
+            release.wait(3)
+
+        def stop(self):
+            pass
+
+    fake = SlowSupervisor()
+    instance.supervisor = fake
+    try:
+        began = time.monotonic()
+        instance._apply_live()
+        elapsed = time.monotonic() - began
+
+        assert elapsed < 1.0                 # UI не ждёт stop/restart
+        assert fake.started.wait(2)
+        assert fake.threads and fake.threads[0] != threading.main_thread().name
+
+        instance._apply_live()               # пачка событий — только pending
+        assert fake.calls == 1
+        assert instance._restart_pending is True
+
+        release.set()
+        assert wait_until(lambda: not instance._actions.empty())
+        instance._drain_actions()            # первый done → старт второго
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if not instance._actions.empty():
+                instance._drain_actions()    # второй done
+            if (fake.calls == 2 and not instance._restart_running
+                    and instance._actions.empty()):
+                break
+            time.sleep(0.01)
+
+        assert fake.calls == 2               # не десять перезапусков
+        assert instance._restart_running is False
+        assert instance._restart_pending is False
+    finally:
+        release.set()
+        instance.destroy()
+
+
+def test_tray_menu_has_translated_open_and_live_pause_label(tmp_path, monkeypatch):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    menu_items = []
+
+    class FakeMenuItem:
+        def __init__(self, text, action, default=False):
+            self.text = text
+            self.action = action
+            self.default = default
+
+    class FakeMenu:
+        def __init__(self, *items):
+            self.items = items
+            menu_items.extend(items)
+
+    class FakeIcon:
+        def __init__(self, name, image, title, menu):
+            self.menu = menu
+
+        def run_detached(self):
+            pass
+
+        def update_menu(self):
+            pass
+
+        def stop(self):
+            pass
+
+    fake_pystray = types.SimpleNamespace(
+        Menu=FakeMenu, MenuItem=FakeMenuItem, Icon=FakeIcon)
+    monkeypatch.setitem(sys.modules, "pystray", fake_pystray)
+    monkeypatch.setattr(instance, "_tray_image", lambda: object())
+    try:
+        assert instance._start_tray() is True
+        open_item, pause_item, _exit_item = menu_items
+
+        assert open_item.text == i18n.tr("open")
+        assert open_item.text != "open"
+        assert callable(pause_item.text)
+        assert pause_item.text(None) == i18n.tr("pause")
+
+        instance.toggle_pause()
+        assert pause_item.text(None) == i18n.tr("resume")
+        assert pause_item.text(None) != i18n.tr("pause")
+    finally:
+        instance.destroy()
+
+
+def test_silent_saved_ip_offers_rediscovery_after_30_seconds(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    try:
+        instance._clock = lambda: 100.0
+        instance.set_status({"state": "lamp_silent"})
+        assert instance.hint_var.get() == ""
+        assert str(instance.find_button.cget("default")) != "active"
+
+        instance._clock = lambda: 131.0
+        instance.set_status({"state": "lamp_silent"})
+        assert instance.hint_var.get() == i18n.tr("lan_hint")
+        assert str(instance.find_button.cget("default")) == "active"
+        assert instance._discovering is False      # поиск не запущен сам
+
+        instance._clock = lambda: 200.0
+        instance.set_status({"state": "connected"})
+        assert instance._bad_since is None
+    finally:
+        instance.destroy()
+
+
+def test_crashed_saved_ip_also_offers_rediscovery(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    try:
+        instance._clock = lambda: 10.0
+        instance.set_status({"state": "crashed"})
+        instance._clock = lambda: 41.0
+        instance.set_status({"state": "crashed"})
+        assert instance.hint_var.get() == i18n.tr("lan_hint")
+        assert str(instance.find_button.cget("default")) == "active"
+    finally:
+        instance.destroy()
+
+
+def test_probe_any_accepts_a_non_lamp_model(monkeypatch):
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    monkeypatch.setattr(discover, "TCP_PORT", port)
+
+    def serve():
+        try:
+            conn, _ = server.accept()
+            with conn:
+                conn.recv(4096)
+                conn.sendall(b'{"id":1,"result":["on","desklight"]}\r\n')
+        finally:
+            server.close()
+
+    worker = threading.Thread(target=serve, daemon=True)
+    worker.start()
+    try:
+        lamp = app_module.probe_any("127.0.0.1", timeout=2.0)
+    finally:
+        worker.join(2)
+
+    assert lamp is not None
+    assert lamp.ip == "127.0.0.1"
+    assert lamp.model == "desklight"     # не отфильтрован как "не лампа"
+
+
+def test_manual_ip_saves_any_device_and_warns_about_model(tmp_path, monkeypatch):
+    instance = make_app(tmp_path, {})
+    try:
+        monkeypatch.setattr(instance, "_start_engine", lambda: None)
+        monkeypatch.setattr(
+            app_module, "probe_any",
+            lambda ip: discover.Lamp(ip, "desklight", "on"))
+
+        instance.manual_var.set("192.168.1.50")
+        instance._submit_manual_ip()
+
+        config = read_config(tmp_path)
+        assert config["ip"] == "192.168.1.50"
+        assert config["device_model"] == "desklight"
+        assert instance.hint_var.get() == i18n.tr("non_lamp_warning")
+    finally:
+        instance.destroy()
+
+
+def test_manual_ip_lamp_model_has_no_warning_and_failed_probe_keeps_manual(
+        tmp_path, monkeypatch):
+    instance = make_app(tmp_path, {})
+    try:
+        monkeypatch.setattr(instance, "_start_engine", lambda: None)
+        monkeypatch.setattr(
+            app_module, "probe_any",
+            lambda ip: discover.Lamp(ip, "lamp15", "on"))
+
+        instance.manual_var.set("192.168.1.60")
+        instance._submit_manual_ip()
+        assert read_config(tmp_path)["ip"] == "192.168.1.60"
+        assert instance.hint_var.get() == ""
+
+        monkeypatch.setattr(app_module, "probe_any", lambda ip: None)
+        instance.manual_var.set("192.168.1.61")
+        instance._submit_manual_ip()
+        assert read_config(tmp_path)["ip"] == "192.168.1.60"   # не сохранён
+        assert i18n.tr("not_found") in instance.status_var.get()
+        assert instance.manual_frame.winfo_manager() == "grid"
     finally:
         instance.destroy()

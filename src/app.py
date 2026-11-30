@@ -11,8 +11,10 @@ import argparse
 import json
 import os
 import queue
+import socket
 import sys
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
@@ -30,9 +32,18 @@ DISCOVER_DELAY_MS = 1500
 DISCOVER_POLL_MS = 200
 ACTION_POLL_MS = 200
 RESTART_DELAY_MS = 400
+REDISCOVER_AFTER = 30.0
 WINDOW_WIDTH = 380
 WINDOW_HEIGHT = 420
 ICON_PATH = Path(__file__).resolve().parent.parent / "assets" / "icon.ico"
+
+# Состояния, после которых сохранённый IP может быть протухшим: через
+# REDISCOVER_AFTER секунд окно предлагает найти лампу заново.
+BAD_IP_STATES = {"lamp_silent", "silent", "crashed"}
+
+# Сырой get_prop без фильтра модели — для ручного ввода IP.
+_QUERY = b'{"id":1,"method":"get_prop","params":["power","model"]}\r\n'
+
 
 # Состояния движка из status.json. Неизвестное состояние показывается как
 # есть: новая прошивка не должна ронять окно.
@@ -68,6 +79,46 @@ def _load_settings(path: Path) -> Settings:
     except (OSError, ValueError):
         data = None
     return Settings.from_dict(data)
+
+
+def probe_any(ip: str, timeout: float = 0.35) -> discover.Lamp | None:
+    """Спросить у ``ip`` power/model без фильтра модели.
+
+    :func:`discover.probe` оставляет только ``lamp*`` — для ручного ввода IP
+    это слишком строго: устройство с другой прошивкой надо принять, а окно
+    только предупредит, что модель не проверялась. ``None`` — никто не ответил
+    или ответ не похож на ``get_prop``.
+    """
+    sock = None
+    raw = b""
+    try:
+        sock = socket.create_connection((ip, discover.TCP_PORT), timeout=timeout)
+        sock.sendall(_QUERY)
+        buf = b""
+        while b"\r\n" not in buf and len(buf) < 4096:
+            chunk = sock.recv(1024)
+            if not chunk:
+                break
+            buf += chunk
+        raw = buf
+    except OSError:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    info = discover.parse_reply(raw)
+    if not info:
+        return None
+    model = info.get("model")
+    power = info.get("power")
+    return discover.Lamp(
+        ip,
+        model if isinstance(model, str) else "",
+        power if isinstance(power, str) else "",
+    )
 
 
 def focus_existing(title: str) -> None:
@@ -139,8 +190,13 @@ class AmbilightApp:
         self._discovering = False
         self.discovery_done = True
         self._discovery_result: tuple[list[discover.Lamp], str | None] = ([], None)
-        self._actions: queue.Queue[str] = queue.Queue()
+        self._actions: queue.Queue[object] = queue.Queue()
         self._tray_icon = None
+        self._restart_running = False
+        self._restart_pending = False
+        self._clock = time.monotonic
+        self._bad_since: float | None = None
+        self._rediscovery_offered = False
 
     # --- виджеты ---------------------------------------------------------
 
@@ -503,28 +559,50 @@ class AmbilightApp:
         self._restart_job = self._after(RESTART_DELAY_MS, self._apply_live)
 
     def _apply_live(self) -> None:
+        """Перезапустить движок в фоне, не блокируя главный поток.
+
+        ``Supervisor.stop`` держит окно до 6 секунд (тёплый кадр + ожидание
+        процесса), поэтому сам перезапуск идёт в отдельном потоке. Пока он
+        работает, новые изменения только ставят флаг ``pending``: пачка
+        событий слайдера даёт максимум один дополнительный перезапуск.
+        """
         self._restart_job = None
         if self._quitting or not self.supervisor.is_running():
             return
-        try:
-            self.supervisor.restart()
-        except OSError as exc:
-            self._set_error(str(exc))
+        if self._restart_running:
+            self._restart_pending = True
             return
-        if self.settings.paused:
-            self._write_pause_flag(True)
+        self._restart_running = True
+        self._restart_pending = False
+        self.set_status({"state": "starting"})
+        threading.Thread(target=self._restart_worker, daemon=True,
+                         name="ambilight-restart").start()
+
+    def _restart_worker(self) -> None:
+        error = None
+        try:
+            if not self._quitting:
+                self.supervisor.restart()
+                if self.settings.paused:
+                    self.pause_path.parent.mkdir(parents=True, exist_ok=True)
+                    self.pause_path.write_text("1", encoding="utf-8")
+                if self._quitting:      # вышли, пока шёл перезапуск
+                    self.supervisor.stop()
+        except Exception as exc:
+            error = str(exc) or exc.__class__.__name__
+        self._actions.put(("restart_done", error))
 
     def _restart_engine_now(self) -> None:
         if not self.settings.ip.strip():
             return
-        self.set_status({"state": "starting"})
-        try:
-            self.supervisor.restart()
-        except OSError as exc:
-            self._set_error(str(exc))
+        if self._restart_running:
+            self._restart_pending = True
             return
-        if self.settings.paused:
-            self._write_pause_flag(True)
+        self._restart_running = True
+        self._restart_pending = False
+        self.set_status({"state": "starting"})
+        threading.Thread(target=self._restart_worker, daemon=True,
+                         name="ambilight-restart").start()
 
     def set_status(self, data: dict | None) -> None:
         """Строка статуса по словарю супервизора; чужие состояния — как есть."""
@@ -540,6 +618,32 @@ class AmbilightApp:
                 self.restart_button.grid()
             else:
                 self.restart_button.grid_remove()
+        self._track_engine_health(state)
+
+    def _track_engine_health(self, state: object) -> None:
+        """Через 30 с молчания/падения предложить найти лампу заново.
+
+        Поиск сам не запускается: окно только показывает подсказку и делает
+        кнопку «Найти» заметной, чтобы человек решил сам.
+        """
+        if not self.settings.ip.strip() or state not in BAD_IP_STATES:
+            self._bad_since = None
+            return
+        now = self._clock()
+        if self._bad_since is None:
+            self._bad_since = now
+        elif (now - self._bad_since >= REDISCOVER_AFTER
+              and not self._rediscovery_offered):
+            self._offer_rediscovery()
+
+    def _offer_rediscovery(self) -> None:
+        self._rediscovery_offered = True
+        self.hint_var.set(i18n.tr("lan_hint"))
+        try:
+            self.find_button.configure(default="active")
+            self.find_button.focus_set()
+        except tk.TclError:
+            pass
 
     def _poll_status(self) -> None:
         self._status_job = None
@@ -566,6 +670,9 @@ class AmbilightApp:
         self._discovering = True
         self.discovery_done = False
         self._discovery_result = ([], None)
+        self._bad_since = None
+        self._rediscovery_offered = False
+        self.find_button.configure(default="normal")
         self.find_button.state(["disabled"])
         self.hint_var.set("")
         self.status_var.set("● " + i18n.tr("searching"))
@@ -619,6 +726,9 @@ class AmbilightApp:
             "ip": lamp.ip,
             "device_model": lamp.model,
         })
+        self._bad_since = None
+        self._rediscovery_offered = False
+        self.find_button.configure(default="normal")
         self.lamp_var.set(i18n.tr("lamp_line", ip=lamp.ip,
                                   model=lamp.model or "—"))
         self.manual_var.set(lamp.ip)
@@ -631,11 +741,19 @@ class AmbilightApp:
             self._start_engine()
 
     def _submit_manual_ip(self) -> None:
+        """Ручной IP: любой ответивший на 55443, без фильтра ``lamp*``."""
         ip = self.manual_var.get().strip()
         if not ip:
             return
-        model = self.settings.device_model if ip == self.settings.ip else ""
-        self._use_lamp(discover.Lamp(ip, model, ""))
+        lamp = probe_any(ip)
+        if lamp is None:
+            self.status_var.set("● " + i18n.tr("not_found"))
+            self.hint_var.set(i18n.tr("lan_hint"))
+            self._show_manual_entry()
+            return
+        self._use_lamp(lamp)
+        if not lamp.model.startswith("lamp"):
+            self.hint_var.set(i18n.tr("non_lamp_warning"))
 
     def _show_lamp_list(self, lamps: list[discover.Lamp]) -> None:
         top = tk.Toplevel(self.root)
@@ -688,32 +806,35 @@ class AmbilightApp:
         except Exception:
             return None
 
-    def _start_tray(self) -> None:
-        """Поднять значок; без pystray окно продолжает работать."""
+    def _start_tray(self) -> bool:
+        """Поднять значок. ``False`` — трея нет, окно должно закрываться штатно."""
         try:
             import pystray
         except Exception:
             self._tray_icon = None
-            return
+            return False
         image = self._tray_image()
         if image is None:
             self._tray_icon = None
-            return
-        menu = pystray.Menu(
-            pystray.MenuItem(i18n.tr("open"),
-                             lambda *_args: self._actions.put("open"),
-                             default=True),
-            pystray.MenuItem(self._pause_text(),
-                             lambda *_args: self._actions.put("pause")),
-            pystray.MenuItem(i18n.tr("exit"),
-                             lambda *_args: self._actions.put("exit")),
-        )
-        self._tray_icon = pystray.Icon(
-            "Ambilight", image, i18n.tr("app_title"), menu)
+            return False
         try:
+            menu = pystray.Menu(
+                pystray.MenuItem(i18n.tr("open"),
+                                 lambda *_args: self._actions.put("open"),
+                                 default=True),
+                # callable — иначе pystray запоминает текст навсегда
+                pystray.MenuItem(lambda _item: self._pause_text(),
+                                 lambda *_args: self._actions.put("pause")),
+                pystray.MenuItem(i18n.tr("exit"),
+                                 lambda *_args: self._actions.put("exit")),
+            )
+            self._tray_icon = pystray.Icon(
+                "Ambilight", image, i18n.tr("app_title"), menu)
             self._tray_icon.run_detached()
         except Exception:
             self._tray_icon = None
+            return False
+        return True
 
     def _stop_tray(self) -> None:
         icon = self._tray_icon
@@ -728,9 +849,10 @@ class AmbilightApp:
         self._actions_job = None
         while True:
             try:
-                action = self._actions.get_nowait()
+                item = self._actions.get_nowait()
             except queue.Empty:
                 break
+            action, payload = item if isinstance(item, tuple) else (item, None)
             if action == "open":
                 self.show()
             elif action == "pause":
@@ -738,6 +860,13 @@ class AmbilightApp:
             elif action == "exit":
                 self._quit()
                 return
+            elif action == "restart_done":
+                self._restart_running = False
+                if payload:
+                    self._set_error(str(payload))
+                if self._restart_pending and not self._quitting:
+                    self._restart_pending = False
+                    self._apply_live()
         self._actions_job = self._after(ACTION_POLL_MS, self._drain_actions)
 
     def show(self) -> None:
@@ -811,11 +940,20 @@ class AmbilightApp:
         self._status_job = None
         self._actions_job = None
 
+    def _fallback_without_tray(self) -> None:
+        """Трея нет — крестик должен выходить, а ``--minimized`` не прятать окно."""
+        self.minimized = False
+        try:
+            self.root.protocol("WM_DELETE_WINDOW", self._quit)
+        except tk.TclError:
+            pass
+
     def run(self) -> None:
         """Запустить движок/поиск, трей и главный цикл окна."""
         if not self._built:
             self.build()
-        self._start_tray()
+        if not self._start_tray():
+            self._fallback_without_tray()
         self._actions_job = self._after(ACTION_POLL_MS, self._drain_actions)
         if self.settings.ip.strip():
             self._start_engine()
