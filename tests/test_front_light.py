@@ -42,10 +42,11 @@ def write_cfg(tmp_path, **extra):
 
 
 class LoopbackLamp:
-    """UDP/TCP-заглушки лампы: UDP отвечает токеном и пишет всё принятое."""
+    """UDP/TCP-заглушки лампы: UDP даёт токен, TCP принимает команды."""
 
     def __init__(self, engine, monkeypatch):
         self.received = []
+        self.received_tcp = []
         self.stop_event = threading.Event()
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp.bind(("127.0.0.1", 0))
@@ -89,9 +90,32 @@ class LoopbackLamp:
             except OSError:
                 break
             self.conns.append(conn)
+            threading.Thread(target=self._read_conn, args=(conn,),
+                             daemon=True).start()
+
+    def _read_conn(self, conn):
+        buf = b""
+        conn.settimeout(0.1)
+        while not self.stop_event.is_set():
+            try:
+                chunk = conn.recv(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            while b"\r\n" in buf:
+                line, buf = buf.split(b"\r\n", 1)
+                try:
+                    obj = json.loads(line.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                self.received_tcp.append((time.monotonic(), obj))
 
     def front_commands(self):
-        return [(ts, obj) for ts, obj in list(self.received)
+        return [(ts, obj) for ts, obj in list(self.received_tcp)
                 if obj.get("method") in ("set_bright", "set_ct_abx")]
 
     def close(self):
@@ -156,16 +180,15 @@ def test_front_file_applies_once_and_ignores_repeat(engine_module, monkeypatch,
         assert run.wait_for(lambda: len(lamp.front_commands()) >= 2)
         assert [obj["params"] for _, obj in lamp.front_commands()] == [
             [60, "smooth", 200], [4000, "smooth", 200]]
-        assert all(obj.get("token") == "test-token"
-                   for _, obj in lamp.front_commands())
+        assert all("token" not in obj for _, obj in lamp.front_commands())
 
         front.write_text('{"bright": 20, "ct": 3000}', encoding="utf-8")
         assert run.wait_for(lambda: len(lamp.front_commands()) >= 4)
         commands = lamp.front_commands()[2:]
         assert [obj["params"] for _, obj in commands] == [
             [20, "smooth", 200], [3000, "smooth", 200]]
-        # две команды — не чаще одной в 150 мс
-        assert commands[1][0] - commands[0][0] >= 0.13
+        # две команды — не чаще одной в секунду (TCP-квота лампы)
+        assert commands[1][0] - commands[0][0] >= 0.9
 
         # Тот же файл ещё раз: содержимое не изменилось — команд нет.
         front.write_text('{"bright": 20, "ct": 3000}', encoding="utf-8")
@@ -261,14 +284,14 @@ def test_read_front_handles_missing_broken_and_out_of_range(tmp_path):
     assert ambilight.read_front(path) == (61, 4100)
 
 
-class FakeUdp:
+class FakeTcp:
     def __init__(self):
         self.sent = []
         self.broken = False
 
-    def _send(self, method, params):
+    def cmd(self, method, params):
         if self.broken:
-            raise OSError("network is down")
+            return False
         self.sent.append((method, params))
         return True
 
@@ -278,27 +301,49 @@ def test_front_light_waits_for_the_first_successful_read(tmp_path):
 
     path = tmp_path / "front.json"
     front = ambilight.FrontLight(path, 40, 3000)
-    udp = FakeUdp()
+    tcp = FakeTcp()
 
-    assert front.tick(udp, now=10.0) is None            # файла ещё нет
+    assert front.tick(tcp, now=10.0) is None            # файла ещё нет
     path.write_text('{"bright": 45, "ct": 3100}', encoding="utf-8")
     front.poll(now=10.1)
-    assert front.tick(udp, now=10.2) == "set_bright"
-    assert udp.sent[0] == ("set_bright", [45, "smooth", 200])
+    assert front.tick(tcp, now=10.2) == "set_bright"
+    assert tcp.sent[0] == ("set_bright", [45, "smooth", 200])
 
 
-def test_front_light_sends_at_most_one_command_per_150ms():
+def test_front_light_sends_at_most_one_command_per_second():
     import ambilight
 
     front = ambilight.FrontLight(None, 40, 3000)
     front.seen = True
-    udp = FakeUdp()
+    tcp = FakeTcp()
 
-    assert front.tick(udp, now=10.0) == "set_bright"
-    assert front.tick(udp, now=10.10) is None          # рано
-    assert front.tick(udp, now=10.16) == "set_ct_abx"
-    assert front.tick(udp, now=10.50) is None          # то же самое — молчим
-    assert udp.sent == [("set_bright", [40, "smooth", 200]),
+    assert front.tick(tcp, now=10.0) == "set_bright"
+    assert front.tick(tcp, now=10.50) is None          # рано для TCP-квоты
+    assert front.tick(tcp, now=11.0) == "set_ct_abx"
+    assert front.tick(tcp, now=11.5) is None           # то же самое — молчим
+    assert tcp.sent == [("set_bright", [40, "smooth", 200]),
+                        ("set_ct_abx", [3000, "smooth", 200])]
+
+
+def test_a_later_value_replaces_a_pending_one(tmp_path):
+    """Драг не копит очередь: уходит только последнее значение."""
+    import ambilight
+
+    path = tmp_path / "front.json"
+    path.write_text('{"bright": 20, "ct": 3000}', encoding="utf-8")
+    front = ambilight.FrontLight(path, 40, 4000)
+    front.poll(now=10.0)
+    tcp = FakeTcp()
+
+    assert front.tick(tcp, now=10.1) == "set_bright"   # 20
+    path.write_text('{"bright": 21, "ct": 3000}', encoding="utf-8")
+    front.poll(now=10.3)
+    path.write_text('{"bright": 30, "ct": 3000}', encoding="utf-8")
+    front.poll(now=10.6)
+    assert front.tick(tcp, now=11.2) == "set_bright"   # не 21, а 30
+    assert front.tick(tcp, now=12.3) == "set_ct_abx"
+    assert tcp.sent == [("set_bright", [20, "smooth", 200]),
+                        ("set_bright", [30, "smooth", 200]),
                         ("set_ct_abx", [3000, "smooth", 200])]
 
 
@@ -307,12 +352,12 @@ def test_front_light_survives_a_failed_send():
 
     front = ambilight.FrontLight(None, 40, 3000)
     front.seen = True
-    udp = FakeUdp()
-    udp.broken = True
+    tcp = FakeTcp()
+    tcp.broken = True
 
-    assert front.tick(udp, now=10.0) is None            # исключение не выходит
-    udp.broken = False
-    assert front.tick(udp, now=10.20) == "set_bright"   # повтор после сбоя
-    assert front.tick(udp, now=10.40) == "set_ct_abx"
-    assert udp.sent == [("set_bright", [40, "smooth", 200]),
+    assert front.tick(tcp, now=10.0) is None            # ошибка не выходит
+    tcp.broken = False
+    assert front.tick(tcp, now=11.0) == "set_bright"    # повтор после сбоя
+    assert front.tick(tcp, now=12.0) == "set_ct_abx"
+    assert tcp.sent == [("set_bright", [40, "smooth", 200]),
                         ("set_ct_abx", [3000, "smooth", 200])]
