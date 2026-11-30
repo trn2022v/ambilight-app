@@ -34,7 +34,7 @@ jobs:
 
       - name: Build Ambilight.exe
         shell: pwsh
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./build.ps1
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./build.ps1 -Version "${{ github.ref_name }}"
 
       - name: Smoke test the exe (engine mode, no lamp)
         shell: pwsh
@@ -72,6 +72,7 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
+          name: "Ambilight for Yeelight ${{ github.ref_name }}"
           files: |
             dist/Ambilight.exe
             SHA256SUMS.txt

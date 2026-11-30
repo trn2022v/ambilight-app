@@ -1,9 +1,9 @@
-# PyInstaller version resource for Ambilight.exe.
+﻿# PyInstaller version resource for Ambilight.exe (product name: Ambilight for Yeelight).
 # FileDescription/ProductName are what Windows shows in Task Manager.
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 0, 0, 0),
-    prodvers=(1, 0, 0, 0),
+    filevers=(1, 0, 1, 0),
+    prodvers=(1, 0, 1, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -15,14 +15,14 @@ VSVersionInfo(
     StringFileInfo([
       StringTable(
         '040904B0',
-        [StringStruct('CompanyName', 'Ambilight (open source)'),
-         StringStruct('FileDescription', 'Ambilight'),
-         StringStruct('FileVersion', '1.0.0.0'),
+        [StringStruct('CompanyName', 'Ambilight for Yeelight (open source)'),
+         StringStruct('FileDescription', 'Ambilight for Yeelight'),
+         StringStruct('FileVersion', '1.0.1.0'),
          StringStruct('InternalName', 'Ambilight'),
          StringStruct('LegalCopyright', 'MIT License, 2026'),
          StringStruct('OriginalFilename', 'Ambilight.exe'),
-         StringStruct('ProductName', 'Ambilight'),
-         StringStruct('ProductVersion', '1.0.0.0')])
+         StringStruct('ProductName', 'Ambilight for Yeelight'),
+         StringStruct('ProductVersion', '1.0.1.0')])
     ]),
     VarFileInfo([VarStruct('Translation', [1033, 1200])])
   ]

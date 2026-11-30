@@ -1,8 +1,21 @@
-# Changelog
+﻿# Changelog
 
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
+
+## [1.0.1] - 2026-11-30
+
+The product is now called **Ambilight for Yeelight** in the window title, in the
+tray tooltip, in Task Manager and in the release name. The file is still
+`Ambilight.exe` so existing download links, the autostart entry and the
+migration path keep working.
+
+### Changed
+
+- Display name is "Ambilight for Yeelight" (version resource, window, releases).
+- The release build takes its version from the git tag, so `v1.0.1` ships an
+  exe that reports 1.0.1 instead of a hard-coded number.
 
 ## [1.0.0] - 2026-11-30
 

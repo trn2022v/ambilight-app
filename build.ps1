@@ -13,12 +13,17 @@
 .PARAMETER Venv
     Directory for the build environment. Created on first run.
 
+.PARAMETER Version
+    Product version written into the exe, e.g. 1.0.1 or v1.0.1. CI passes the
+    release tag here; without it the version baked into version.txt is used.
+
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File build.ps1
 #>
 [CmdletBinding()]
 param(
     [string]$Venv = "build-venv",
+    [string]$Version = "",
     [switch]$AllowAnyPython
 )
 
@@ -31,6 +36,24 @@ foreach ($required in @("assets\icon.ico", "version.txt", "requirements.txt", "r
     if (-not (Test-Path -LiteralPath $required)) {
         throw "Missing $required"
     }
+}
+
+# Версия берётся из тега в CI; без -Version остаётся та, что в version.txt.
+$versionFile = Join-Path $PSScriptRoot "version.txt"
+if ($Version) {
+    $clean = $Version.TrimStart("v")
+    if ($clean -notmatch '^\d+\.\d+\.\d+$') {
+        throw "Version must look like 1.2.3 or v1.2.3, got '$Version'"
+    }
+    $major, $minor, $patch = $clean.Split(".")
+    $content = Get-Content -LiteralPath $versionFile -Raw
+    $content = $content -replace 'filevers=\(\d+, \d+, \d+, \d+\)', "filevers=($major, $minor, $patch, 0)"
+    $content = $content -replace 'prodvers=\(\d+, \d+, \d+, \d+\)', "prodvers=($major, $minor, $patch, 0)"
+    $content = $content -replace "'FileVersion', '\d+\.\d+\.\d+\.\d+'", "'FileVersion', '$clean.0'"
+    $content = $content -replace "'ProductVersion', '\d+\.\d+\.\d+\.\d+'", "'ProductVersion', '$clean.0'"
+    $versionFile = Join-Path $PSScriptRoot "version.generated.txt"
+    Set-Content -LiteralPath $versionFile -Value $content -Encoding UTF8 -NoNewline
+    Write-Host "Version resource: $clean"
 }
 
 $python = Join-Path $Venv "Scripts\python.exe"
@@ -81,7 +104,7 @@ $root = $PSScriptRoot
     --name Ambilight `
     --icon (Join-Path $root "assets\icon.ico") `
     --add-data "$(Join-Path $root 'assets\icon.ico');assets" `
-    --version-file (Join-Path $root "version.txt") `
+    --version-file $versionFile `
     --hidden-import pystray._win32 `
     --paths (Join-Path $root "src") `
     --specpath (Join-Path $root "build") `

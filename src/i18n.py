@@ -1,4 +1,4 @@
-"""Строки интерфейса на русском и английском.
+﻿"""Строки интерфейса на русском и английском.
 
 Каждая видимая надпись окна берётся отсюда через :func:`tr`. Язык выбирается
 один раз при старте (:func:`detect_language` → :func:`set_language`) и дальше
@@ -16,7 +16,7 @@ _LANG_MASK = 0x3FF
 
 STRINGS: dict[str, dict[str, str]] = {
     "ru": {
-        "app_title": "Ambilight",
+        "app_title": "Ambilight for Yeelight",
         "lamp_line": "Лампа: {ip} · {model}",
         "lamp_line_no_model": "Лампа: {ip}",
         "lamp_unknown": "Лампа: не выбрана",
@@ -64,7 +64,7 @@ STRINGS: dict[str, dict[str, str]] = {
         ),
     },
     "en": {
-        "app_title": "Ambilight",
+        "app_title": "Ambilight for Yeelight",
         "lamp_line": "Lamp: {ip} · {model}",
         "lamp_line_no_model": "Lamp: {ip}",
         "lamp_unknown": "Lamp: not selected",

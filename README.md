@@ -1,4 +1,4 @@
-﻿# Ambilight
+﻿# Ambilight for Yeelight
 
 Подсветка Yeelight Screen Light Bar Pro цветами того, что происходит на экране.
 Один `.exe`, без установки, без Python, без аккаунта и облака.
@@ -147,7 +147,7 @@ MIT, см. [LICENSE](LICENSE). Делайте что хотите, только 
 
 ### What it is
 
-Ambilight mirrors the colors of your screen onto a Yeelight Screen Light Bar
+Ambilight for Yeelight mirrors the colors of your screen onto a Yeelight Screen Light Bar
 Pro over the local network — no account, no cloud, no Python, one portable
 `.exe` for Windows 10/11 x64.
 
@@ -165,7 +165,7 @@ language, and import of settings from the old script-based install on first
 run.
 
 <!-- Screenshot -->
-![Ambilight window](docs/screenshot.png)
+![Ambilight for Yeelight](docs/screenshot.png)
 
 ### Quick start
 
