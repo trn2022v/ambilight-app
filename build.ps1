@@ -18,7 +18,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Venv = "build-venv"
+    [string]$Venv = "build-venv",
+    [switch]$AllowAnyPython
 )
 
 $ErrorActionPreference = "Stop"
@@ -26,7 +27,7 @@ Set-Location -LiteralPath $PSScriptRoot
 
 Write-Host "Ambilight build: $PSScriptRoot"
 
-foreach ($required in @("assets\icon.ico", "version.txt", "requirements.txt", "src\app.py")) {
+foreach ($required in @("assets\icon.ico", "version.txt", "requirements.txt", "requirements-dev.txt", "src\app.py")) {
     if (-not (Test-Path -LiteralPath $required)) {
         throw "Missing $required"
     }
@@ -54,13 +55,17 @@ if (-not (Test-Path -LiteralPath $python)) {
 
 $version = (& $python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')").Trim()
 if ($version -ne "3.11") {
-    Write-Warning "Expected Python 3.11, got $version"
+    if ($AllowAnyPython) {
+        Write-Warning "Building with Python $version; 3.11 is the tested version."
+    } else {
+        throw "Python 3.11 is required, got $version. Pass -AllowAnyPython to try anyway."
+    }
 }
 
 & $python -m pip install --disable-pip-version-check --upgrade pip
 if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed" }
 
-& $python -m pip install --disable-pip-version-check -r requirements.txt pyinstaller
+& $python -m pip install --disable-pip-version-check -r requirements.txt -r requirements-dev.txt
 if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 
 # Absolute paths: the spec file lives in build\, so relative paths inside it
@@ -75,6 +80,7 @@ $root = $PSScriptRoot
     --noupx `
     --name Ambilight `
     --icon (Join-Path $root "assets\icon.ico") `
+    --add-data "$(Join-Path $root 'assets\icon.ico');assets" `
     --version-file (Join-Path $root "version.txt") `
     --hidden-import pystray._win32 `
     --paths (Join-Path $root "src") `

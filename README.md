@@ -14,7 +14,9 @@
 
 Программа снимает цвета с верхней полосы экрана (или со всего экрана, или по
 краям) и отправляет их на лампу Yeelight по локальной сети, 30 кадров в
-секунду. Лампа находится сама: сканирование подсети по TCP 55443 и проверка
+секунду. Если UDP-поток открыть не удаётся, приложение честно переходит на
+TCP-резерв — 1 кадр в 1,5 секунды: цвет остаётся, плавность падает. Лампа
+находится сама: сканирование подсети по TCP 55443 и проверка
 модели (`lamp*`). Вводить IP руками нужно только если автопоиск не сработал.
 
 Возможности:
@@ -53,8 +55,17 @@
 
 Это не значит, что в файле вирус: весь исходный код лежит в этом
 репозитории, а `.exe` собирается из него автоматически на GitHub Actions при
-каждом теге. Хэш файла публикуется рядом с релизом в `SHA256SUMS.txt` —
-можете сравнить.
+каждом релизном теге `v*`. Хэш файла публикуется рядом с релизом в
+`SHA256SUMS.txt`. Проверить скачанное можно так:
+
+```powershell
+certutil -hashfile .\Ambilight.exe SHA256
+Get-FileHash .\Ambilight.exe -Algorithm SHA256
+```
+
+Строка в `SHA256SUMS.txt` выглядит как `<hash>  Ambilight.exe` (два пробела
+между хэшем и именем файла). Хэш из `certutil` или `Get-FileHash` должен
+совпасть с ней; регистр букв не важен.
 
 Если Windows ругается сильнее обычного (например, антивирус удаляет файл),
 скачайте исходники и соберите сами — см. «Сборка из исходников». Ложные
@@ -93,15 +104,20 @@
 Нужны Windows и Python 3.11 (x64).
 
 ```powershell
-git clone <этот-репозиторий> ambilight-app
+git clone https://github.com/<ваш-аккаунт>/ambilight-app.git ambilight-app
 cd ambilight-app
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
+Замените `<ваш-аккаунт>` на аккаунт, где опубликован репозиторий, — или скачайте
+ZIP с исходниками со страницы Releases и распакуйте его.
+
 `build.ps1` создаст окружение `build-venv`, поставит зафиксированные версии из
-`requirements.txt` и PyInstaller, соберёт `dist\Ambilight.exe` (около 30 МБ) и
-напечатает путь и размер. Сборка без установки Python не получится — для
-запуска скачанного `.exe` Python не нужен.
+`requirements.txt` и `requirements-dev.txt` (PyInstaller тоже зафиксирован),
+соберёт `dist\Ambilight.exe` (около 30 МБ) и напечатает путь и размер. Сборка
+без установки Python не получится — для запуска скачанного `.exe` Python не
+нужен. Для сборки на другой версии Python есть ключ `-AllowAnyPython`, но
+рабочая и проверенная версия — 3.11.
 
 Запуск из исходников без сборки:
 
@@ -135,9 +151,10 @@ Pro over the local network — no account, no cloud, no Python, one portable
 `.exe` for Windows 10/11 x64.
 
 It samples the top strip of the screen (or the whole screen, or the edges) and
-streams the color to the lamp at up to 30 fps. The lamp is discovered
-automatically by scanning the local /24 subnet on TCP 55443 and checking the
-model (`lamp*`); manual IP entry is only a fallback.
+streams the color to the lamp at up to 30 fps. If UDP is unavailable the app
+falls back to TCP at one frame per 1.5 s — the colors are there, the motion is
+not. The lamp is discovered automatically by scanning the local /24 subnet on
+TCP 55443 and checking the model (`lamp*`); manual IP entry is only a fallback.
 
 Features: a single 380×420 settings window, auto-discovery, pause (lamp goes
 warm white, the physical dial stays responsive), tray icon (open / pause /
@@ -168,9 +185,19 @@ free open-source project cannot justify. SmartScreen therefore says "Unknown
 publisher" — click **More info → Run anyway**.
 
 The full source is in this repository and the exe is built from it by GitHub
-Actions on every `v*` tag. `SHA256SUMS.txt` is published with each release so
-you can verify the download. UPX is disabled in the build to reduce false
-antivirus positives; if your AV still flags it, build from source.
+Actions on every release tag `v*`. `SHA256SUMS.txt` is published with each
+release; verify the download like this:
+
+```powershell
+certutil -hashfile .\Ambilight.exe SHA256
+Get-FileHash .\Ambilight.exe -Algorithm SHA256
+```
+
+A line in `SHA256SUMS.txt` looks like `<hash>  Ambilight.exe` (two spaces
+between the hash and the file name). The hash from `certutil` or
+`Get-FileHash` must match it; letter case does not matter. UPX is disabled in
+the build to reduce false antivirus positives; if your AV still flags the exe,
+build from source.
 
 ### The physical dial
 
@@ -199,13 +226,18 @@ logs and status in `%LOCALAPPDATA%\Ambilight\`.
 Windows and Python 3.11 (x64):
 
 ```powershell
-git clone <this-repository> ambilight-app
+git clone https://github.com/<your-account>/ambilight-app.git ambilight-app
 cd ambilight-app
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-`build.ps1` creates `build-venv`, installs the pinned `requirements.txt` plus
-PyInstaller, and produces `dist\Ambilight.exe` (~30 MB). Running from source:
+Replace `<your-account>` with the account that hosts this repository, or
+download the source ZIP from the Releases page.
+
+`build.ps1` creates `build-venv`, installs the pinned `requirements.txt` and
+`requirements-dev.txt` (PyInstaller is pinned there too), and produces
+`dist\Ambilight.exe` (~30 MB). Builds on a Python other than 3.11 are possible
+with `-AllowAnyPython`, but 3.11 is the tested version. Running from source:
 
 ```powershell
 python -m venv .venv
