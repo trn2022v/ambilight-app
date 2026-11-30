@@ -136,9 +136,9 @@ def test_clamp_returns_new_object_and_leaves_original_alone():
 
 def test_zones_label_returns_i18n_key():
     assert settings.Settings(zones=1).zones_label() == "zones_1"
-    assert settings.Settings(zones=2).zones_label() == "zones_3"
+    assert settings.Settings(zones=2).zones_label() == "zones_custom"
     assert settings.Settings(zones=3).zones_label() == "zones_3"
-    assert settings.Settings(zones=4).zones_label() == "zones_3"
+    assert settings.Settings(zones=4).zones_label() == "zones_custom"
 
 
 def test_roundtrip_keeps_unknown_keys_out():
