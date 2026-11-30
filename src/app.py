@@ -22,6 +22,7 @@ from tkinter import ttk
 import autostart
 import discover
 import i18n
+import migrate
 import paths
 import single
 from settings import Settings
@@ -1018,6 +1019,10 @@ def main(argv: list[str] | None = None) -> int:
         focus_existing(i18n.tr("app_title"))
         return 0
     try:
+        # До первого запуска движка: старый скрипт держит UDP-сессию лампы.
+        # Повторный запуск сюда не доходит (мьютекс выше), а после первого
+        # прохода миграция видит свой маркер и ничего не делает.
+        migrate.run(migrate.app_dir(), migrate.startup_dir())
         instance = AmbilightApp(minimized=args.minimized)
         try:
             instance.build()
