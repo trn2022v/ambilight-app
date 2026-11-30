@@ -42,12 +42,16 @@ def _marker() -> Path:
     return paths.local_dir() / "migrated.flag"
 
 
-def test_migration_stops_old_engine_removes_lnk_and_imports(tmp_path):
+def test_migration_stops_old_engine_removes_lnk_and_imports(tmp_path,
+                                                            monkeypatch):
     exe_dir = tmp_path / "app"; exe_dir.mkdir()
     (exe_dir / "config.json").write_text('{"ip": "10.0.0.5", "zones": 3}',
                                          encoding="utf-8")
     startup = tmp_path / "Startup"; startup.mkdir()
     lnk = startup / "Ambilight.lnk"; lnk.write_text("x")
+    monkeypatch.setattr(
+        migrate, "_shortcut_info",
+        lambda _path: (r"C:\Python311\pythonw.exe", "ambilight.py"))
     calls = []
     res = migrate.run(exe_dir, startup, kill_old=lambda: calls.append(1) or True)
     assert res == {"stopped_old": True, "removed_lnk": True, "imported": True}
@@ -132,11 +136,14 @@ def test_existing_new_config_is_not_overwritten(tmp_path, env):
     assert cfg["zones"] == 1
 
 
-def test_migration_is_idempotent(tmp_path, env):
+def test_migration_is_idempotent(tmp_path, env, monkeypatch):
     exe_dir = tmp_path / "app"
     _write(exe_dir / "config.json", {"zones": 2})
     startup = tmp_path / "Startup"; startup.mkdir()
     (startup / "Ambilight.lnk").write_text("x")
+    monkeypatch.setattr(
+        migrate, "_shortcut_info",
+        lambda _path: (r"C:\Python311\pythonw.exe", "ambilight.py"))
     calls = []
 
     first = migrate.run(exe_dir, startup, kill_old=lambda: calls.append(1) or True)
@@ -183,6 +190,16 @@ def test_autostart_is_enabled_with_current_executable(tmp_path, env):
     migrate.run(tmp_path / "app", startup, kill_old=lambda: False)
 
     assert env.enabled == [sys.executable]
+
+
+def test_autostart_true_is_written_to_imported_config(tmp_path, env):
+    exe_dir = tmp_path / "app"
+    _write(exe_dir / "config.json", {"zones": 2, "autostart": False})
+    startup = tmp_path / "Startup"; startup.mkdir()
+
+    migrate.run(exe_dir, startup, kill_old=lambda: False)
+
+    assert paths.load_config()["autostart"] is True
 
 
 def test_shortcut_for_new_app_is_kept(tmp_path):
@@ -239,7 +256,7 @@ def test_shortcut_without_arguments_is_kept(tmp_path):
     assert lnk.exists()
 
 
-def test_unreadable_shortcut_is_removed_without_raising(tmp_path):
+def test_unreadable_shortcut_is_kept_without_raising(tmp_path):
     startup = tmp_path / "Startup"; startup.mkdir()
     lnk = startup / "Ambilight.lnk"
     lnk.write_text("not a real shortcut")
@@ -247,8 +264,34 @@ def test_unreadable_shortcut_is_removed_without_raising(tmp_path):
     def broken(_path):
         raise OSError("bad shortcut")
 
-    assert migrate.remove_old_shortcut(startup, resolve=broken) is True
-    assert not lnk.exists()
+    assert migrate.remove_old_shortcut(startup, resolve=broken) is False
+    assert lnk.exists()
+
+
+def test_shortcut_without_evidence_is_kept(tmp_path):
+    startup = tmp_path / "Startup"; startup.mkdir()
+    lnk = startup / "Ambilight.lnk"
+    lnk.write_text("not a real shortcut")
+
+    assert migrate.remove_old_shortcut(startup, resolve=lambda _path: None) is False
+    assert lnk.exists()
+
+
+def test_run_keeps_shortcut_whose_target_cannot_be_read(tmp_path, env,
+                                                       monkeypatch):
+    startup = tmp_path / "Startup"; startup.mkdir()
+    lnk = startup / "Ambilight.lnk"
+    lnk.write_text("not a real shortcut")
+
+    def broken(_path):
+        raise OSError("PowerShell is blocked")
+
+    monkeypatch.setattr(migrate, "_shortcut_info", broken)
+
+    res = migrate.run(tmp_path / "app", startup, kill_old=lambda: False)
+
+    assert res["removed_lnk"] is False
+    assert lnk.exists()
 
 
 def test_missing_startup_folder_is_ignored(tmp_path):
@@ -274,18 +317,23 @@ def test_stop_old_engine_writes_flag_and_terminates_leftovers(tmp_path):
     script.parent.mkdir()
     script.write_text("", encoding="utf-8")
     terminated = []
+    state = {"alive": True}
+
+    def terminate(pid):
+        terminated.append(pid)
+        state["alive"] = False
 
     res = migrate.stop_old_engine(
         wait=0,
         _list=lambda: [(4242, f'"C:\\Python311\\python.exe" "{script}"',
                         r"C:\Python311\python.exe")],
-        _alive=lambda _pid: True,
-        _terminate=terminated.append,
+        _alive=lambda _pid: state["alive"],
+        _terminate=terminate,
         _sleep=lambda _seconds: None,
     )
 
     assert res is True
-    assert (script.parent / "stop.flag").is_file()
+    assert not (script.parent / "stop.flag").exists()
     assert terminated == [4242]
 
 
@@ -326,11 +374,47 @@ def test_stop_old_engine_returns_false_without_processes():
     assert migrate.stop_old_engine(wait=0, _list=lambda: []) is False
 
 
-def test_stop_old_engine_survives_enumeration_failure():
+def test_stop_old_engine_propagates_enumeration_failure():
     def broken():
         raise OSError("WMI is unavailable")
 
-    assert migrate.stop_old_engine(wait=0, _list=broken) is False
+    with pytest.raises(OSError):
+        migrate.stop_old_engine(wait=0, _list=broken)
+
+
+def test_stop_old_engine_raises_when_process_survives(tmp_path):
+    script = tmp_path / "old" / "ambilight.py"
+    script.parent.mkdir()
+    script.write_text("", encoding="utf-8")
+
+    with pytest.raises(RuntimeError):
+        migrate.stop_old_engine(
+            wait=0,
+            _list=lambda: [(4242, f'python "{script}"', None)],
+            _alive=lambda _pid: True,
+            _terminate=lambda _pid: None,
+            _sleep=lambda _seconds: None,
+        )
+
+    # флаг остаётся: следующая попытка снова попросит старый движок выйти
+    assert (script.parent / "stop.flag").is_file()
+
+
+def test_stop_old_engine_propagates_alive_check_failure(tmp_path):
+    script = tmp_path / "old" / "ambilight.py"
+    script.parent.mkdir()
+    script.write_text("", encoding="utf-8")
+
+    def broken(_pid):
+        raise OSError(5, "OpenProcess failed")
+
+    with pytest.raises(OSError):
+        migrate.stop_old_engine(
+            wait=0,
+            _list=lambda: [(4242, f'python "{script}"', None)],
+            _alive=broken,
+            _sleep=lambda _seconds: None,
+        )
 
 
 def test_script_dirs_falls_back_to_legacy_documents_folder(tmp_path, env):
@@ -339,6 +423,12 @@ def test_script_dirs_falls_back_to_legacy_documents_folder(tmp_path, env):
     (legacy / "ambilight.py").write_text("", encoding="utf-8")
 
     assert migrate._script_dirs("python -u ambilight.py") == [legacy]
+
+
+def test_script_dirs_skips_folder_without_script(tmp_path, env):
+    (env.home / "Documents" / "ambilight").mkdir(parents=True)
+
+    assert migrate._script_dirs("python -u ambilight.py") == []
 
 
 def test_main_runs_migration_before_starting_app(monkeypatch):
@@ -367,6 +457,7 @@ def test_main_runs_migration_before_starting_app(monkeypatch):
     assert app_module.main([]) == 0
     assert [item if isinstance(item, str) else item[0] for item in order] == [
         "migrate", "create", "build", "run", "destroy"]
+    assert order[0] == ("migrate", (migrate.app_dir(), migrate.startup_dir()))
 
 
 def test_second_launch_does_not_migrate(monkeypatch):

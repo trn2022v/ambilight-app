@@ -51,6 +51,7 @@ _SHORTCUT_READ = (
 )
 
 _STILL_ACTIVE = 259
+_ERROR_INVALID_PARAMETER = 87
 _SYNCHRONIZE = 0x00100000
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _PROCESS_TERMINATE = 0x0001
@@ -129,14 +130,6 @@ def _script_dirs(command_line: str, executable: object = None) -> list[Path]:
             found = False
         if found and candidate.parent not in dirs:
             dirs.append(candidate.parent)
-
-    if not dirs:
-        legacy = Path.home() / "Documents" / "ambilight"
-        try:
-            if legacy.is_dir():
-                dirs.append(legacy)
-        except OSError:
-            pass
     return dirs
 
 
@@ -166,7 +159,12 @@ def _list_processes() -> list[tuple[int, str, str | None]]:
 
 
 def _pid_alive(pid: int) -> bool:
-    """Жив ли процесс (Windows; без psutil)."""
+    """Жив ли процесс (Windows; без psutil).
+
+    Не удалось открыть процесс по причине, отличной от «его больше нет», —
+    это не «мёртв»: вызывающий должен узнать о проблеме, а не решить, что
+    старый движок остановлен.
+    """
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.OpenProcess.restype = ctypes.c_void_p
     kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int,
@@ -174,11 +172,15 @@ def _pid_alive(pid: int) -> bool:
     handle = kernel32.OpenProcess(
         _SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid))
     if not handle:
-        return False
+        error = ctypes.get_last_error()
+        if error == _ERROR_INVALID_PARAMETER:
+            return False
+        raise OSError(error, f"OpenProcess({pid}) failed")
     try:
         code = ctypes.c_ulong()
         if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-            return False
+            error = ctypes.get_last_error()
+            raise OSError(error, f"GetExitCodeProcess({pid}) failed")
         return code.value == _STILL_ACTIVE
     finally:
         kernel32.CloseHandle(ctypes.c_void_p(handle))
@@ -199,55 +201,59 @@ def _terminate_pid(pid: int) -> None:
         kernel32.CloseHandle(ctypes.c_void_p(handle))
 
 
-def _safe_alive(alive, pid: int) -> bool:
-    try:
-        return bool(alive(pid))
-    except Exception:
-        return False
-
-
 def stop_old_engine(*, wait: float = STOP_WAIT, _list=None, _alive=None,
                     _terminate=None, _sleep=time.sleep) -> bool:
     """Остановить старый скрипт: ``stop.flag``, ожидание, затем terminate.
 
     ``_list``/``_alive``/``_terminate``/``_sleep`` — точки подмены для тестов;
-    по умолчанию используются реальные процессы. Возвращает ``True``, если
-    хоть один старый движок был найден, иначе ``False``. Исключения не выходят.
+    по умолчанию используются реальные процессы. ``True`` означает, что
+    старый движок найден и подтверждённо остановлен; ``False`` — что его не
+    было. Ошибка перечисления процессов или живой процесс после terminate
+    поднимают исключение: вызывающий (:func:`run`) тогда не ставит маркер и
+    повторит попытку при следующем запуске.
     """
     list_processes = _list if _list is not None else _list_processes
     alive = _alive if _alive is not None else _pid_alive
     terminate = _terminate if _terminate is not None else _terminate_pid
 
-    try:
-        processes = list(list_processes())
-    except Exception:
-        return False
-
+    processes = list(list_processes())
     targets = [(pid, cmd, exe) for pid, cmd, exe in processes
                if _is_old_engine(cmd)]
     if not targets:
         return False
 
+    flags: list[Path] = []
     for _pid, command, executable in targets:
         for directory in _script_dirs(command, executable):
+            flag = directory / "stop.flag"
             try:
-                (directory / "stop.flag").write_text("1", encoding="utf-8")
+                flag.write_text("1", encoding="utf-8")
             except OSError:
-                pass
+                continue
+            flags.append(flag)
 
     pids = [pid for pid, _cmd, _exe in targets]
     deadline = time.monotonic() + max(0.0, float(wait))
     while time.monotonic() < deadline:
-        if not any(_safe_alive(alive, pid) for pid in pids):
+        if not any(alive(pid) for pid in pids):
             break
         _sleep(POLL_INTERVAL)
 
     for pid in pids:
-        if _safe_alive(alive, pid):
+        if alive(pid):
             try:
                 terminate(pid)
             except Exception:
-                pass
+                pass                       # проверка ниже поднимет ошибку
+
+    if any(alive(pid) for pid in pids):
+        raise RuntimeError("old engine is still running after terminate")
+
+    for flag in flags:
+        try:
+            flag.unlink(missing_ok=True)
+        except OSError:
+            pass
     return True
 
 
@@ -272,12 +278,11 @@ def _is_old_shortcut(info: tuple[str, str] | None) -> bool:
     """Ведёт ли ярлык на старый скрипт.
 
     Новое приложение (``Ambilight.exe --minimized``) не содержит
-    ``ambilight.py`` и остаётся на месте. Нечитаемый ярлык с именем
-    ``Ambilight.lnk`` считается старым: это единственный ярлык, который мы
-    вообще рассматриваем.
+    ``ambilight.py`` и остаётся на месте. Нечитаемый ярлык тоже остаётся:
+    удалять можно только то, что точно принадлежит старой установке.
     """
     if info is None:
-        return True
+        return False
     target, arguments = info
     text = f"{target} {arguments}".replace("/", "\\").lower()
     return "ambilight.py" in text
@@ -288,7 +293,8 @@ def remove_old_shortcut(startup: Path,
     """Удалить ``Startup\\Ambilight.lnk`` старого скрипта; иначе ничего.
 
     ``resolve`` — подмена чтения ярлыка в тестах. Отсутствующая папка,
-    отсутствующий или битый ярлык не бросают исключение.
+    отсутствующий или нечитаемый ярлык не бросают исключение: без
+    доказательства, что ярлык старый, файл не трогаем.
     """
     resolver = resolve if resolve is not None else _shortcut_info
     lnk = Path(startup) / "Ambilight.lnk"
@@ -300,7 +306,7 @@ def remove_old_shortcut(startup: Path,
 
     try:
         info = resolver(lnk)
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         info = None
     if not _is_old_shortcut(info):
         return False
@@ -349,7 +355,7 @@ def import_legacy_config(exe_dir: Path) -> bool:
 
 # --- вход ----------------------------------------------------------------
 
-def run(exe_dir: Path, startup: Path, kill_old=stop_old_engine, *,
+def run(exe_dir: Path, startup_dir: Path, kill_old=stop_old_engine, *,
         enable_autostart=None) -> dict:
     """Выполнить миграцию один раз; вернуть, что удалось сделать.
 
@@ -374,7 +380,7 @@ def run(exe_dir: Path, startup: Path, kill_old=stop_old_engine, *,
         ok = False
 
     try:
-        result["removed_lnk"] = bool(remove_old_shortcut(startup))
+        result["removed_lnk"] = bool(remove_old_shortcut(startup_dir))
     except Exception:
         ok = False
 
@@ -387,6 +393,9 @@ def run(exe_dir: Path, startup: Path, kill_old=stop_old_engine, *,
         enable = enable_autostart if enable_autostart is not None else autostart.enable
         try:
             enable(sys.executable)
+            config = paths.load_config()
+            config["autostart"] = True
+            paths.save_config(config)
         except Exception:
             ok = False
 
