@@ -517,7 +517,10 @@ class AmbilightApp:
         zones = self._int_value(self.zones_var, self.settings.zones)
         note_settings = Settings.from_dict(
             {**self.settings.to_dict(), "zones": zones})
-        self.zone_note_var.set(i18n.tr(note_settings.zones_label()))
+        key = note_settings.zones_label()
+        # Для 1 и 3 текст уже стоит в самой радиокнопке — второй раз не пишем;
+        # заметка нужна только для импортированного «своего» числа зон.
+        self.zone_note_var.set(i18n.tr(key) if key == "zones_custom" else "")
 
     def _refresh_value_labels(self) -> None:
         bright = self._int_value(self.bright_var, self.settings.bright)

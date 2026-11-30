@@ -124,12 +124,34 @@ def test_zone_change_updates_note_and_saves_clamped_config(tmp_path):
     try:
         instance.zones_var.set(1)
         instance._flush_save()
-        assert instance.zone_note_var.get() == i18n.tr("zones_1")
+        assert instance.zone_note_var.get() == ""
         assert read_config(tmp_path)["zones"] == 1
+
+        instance.zones_var.set(3)
+        instance._flush_save()
+        assert instance.zone_note_var.get() == ""
 
         instance.zones_var.set(120)       # за пределами спинбокса
         instance._flush_save()
         assert read_config(tmp_path)["zones"] == 4
+        assert instance.zone_note_var.get() == i18n.tr("zones_custom")
+    finally:
+        instance.destroy()
+
+
+def test_zone_note_only_appears_for_custom_zone_counts(tmp_path):
+    """1 и 3 уже написаны в радиокнопке — дублировать подпись не нужно."""
+    instance = make_app(tmp_path, {"ip": "192.168.1.10", "zones": 1})
+    try:
+        assert instance.zone_note_var.get() == ""
+
+        for zones in (1, 3):
+            instance.zones_var.set(zones)
+            assert instance.zone_note_var.get() == ""
+
+        for zones in (2, 4):
+            instance.zones_var.set(zones)
+            assert instance.zone_note_var.get() == i18n.tr("zones_custom")
     finally:
         instance.destroy()
 
