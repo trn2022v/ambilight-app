@@ -37,6 +37,8 @@ PS_UTF8 = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
 # Сколько ждать штатного выхода старого движка после stop.flag.
 STOP_WAIT = 4.0
 POLL_INTERVAL = 0.2
+# TerminateProcess асинхронен: после него процессу нужно время на teardown.
+SETTLE_WAIT = 1.0
 
 _PROCESS_LIST = (
     "Get-CimInstance Win32_Process | "
@@ -77,13 +79,19 @@ def startup_dir() -> Path:
 
 def _powershell(command: str, *, env: dict | None = None,
                 timeout: float = 15.0) -> str:
-    """Выполнить команду PowerShell и вернуть stdout в UTF-8."""
+    """Выполнить команду PowerShell и вернуть stdout в UTF-8.
+
+    Ненулевой код возврата — ошибка (например, недоступный WMI), а не пустой
+    результат: ``CalledProcessError`` поднимается, чтобы миграция не приняла
+    «не удалось перечислить процессы» за «старых процессов нет».
+    """
     completed = subprocess.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
          PS_UTF8 + command],
         capture_output=True, timeout=timeout, env=env,
         creationflags=NO_WINDOW,
     )
+    completed.check_returncode()
     return completed.stdout.decode("utf-8", "replace")
 
 
@@ -131,6 +139,22 @@ def _script_dirs(command_line: str, executable: object = None) -> list[Path]:
         if found and candidate.parent not in dirs:
             dirs.append(candidate.parent)
     return dirs
+
+
+def _remove_stale_stop_flags() -> None:
+    """Убрать ``stop.flag`` из известных папок старого скрипта.
+
+    Нужно на пути «старых процессов уже нет»: флаг мог остаться от прошлой
+    неудачной попытки, и тогда вручную запущенная старая установка вышла бы
+    сразу же.
+    """
+    home = Path.home()
+    for directory in (home / "Documents" / "ambilight",
+                      home / "Desktop" / "ambilight", app_dir()):
+        try:
+            (Path(directory) / "stop.flag").unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _list_processes() -> list[tuple[int, str, str | None]]:
@@ -220,6 +244,7 @@ def stop_old_engine(*, wait: float = STOP_WAIT, _list=None, _alive=None,
     targets = [(pid, cmd, exe) for pid, cmd, exe in processes
                if _is_old_engine(cmd)]
     if not targets:
+        _remove_stale_stop_flags()
         return False
 
     flags: list[Path] = []
@@ -246,8 +271,23 @@ def stop_old_engine(*, wait: float = STOP_WAIT, _list=None, _alive=None,
             except Exception:
                 pass                       # проверка ниже поднимет ошибку
 
-    if any(alive(pid) for pid in pids):
-        raise RuntimeError("old engine is still running after terminate")
+    # TerminateProcess асинхронен: даём процессу короткое время на teardown.
+    # Ошибка доступа во время teardown — не повод объявлять провал сразу.
+    settle_deadline = time.monotonic() + max(0.0, SETTLE_WAIT)
+    last_error: Exception | None = None
+    while True:
+        try:
+            still_alive = any(alive(pid) for pid in pids)
+        except Exception as exc:
+            still_alive = True
+            last_error = exc
+        if not still_alive:
+            break
+        if time.monotonic() >= settle_deadline:
+            if last_error is not None:
+                raise last_error
+            raise RuntimeError("old engine is still running after terminate")
+        _sleep(POLL_INTERVAL)
 
     for flag in flags:
         try:
@@ -393,9 +433,11 @@ def run(exe_dir: Path, startup_dir: Path, kill_old=stop_old_engine, *,
         enable = enable_autostart if enable_autostart is not None else autostart.enable
         try:
             enable(sys.executable)
-            config = paths.load_config()
-            config["autostart"] = True
-            paths.save_config(config)
+            if (result["imported"] or result["stopped_old"]
+                    or result["removed_lnk"]):
+                config = paths.load_config()
+                config["autostart"] = True
+                paths.save_config(config)
         except Exception:
             ok = False
 

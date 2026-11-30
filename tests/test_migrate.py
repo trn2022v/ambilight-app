@@ -6,6 +6,7 @@
 """
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -202,6 +203,33 @@ def test_autostart_true_is_written_to_imported_config(tmp_path, env):
     assert paths.load_config()["autostart"] is True
 
 
+def test_noop_pass_does_not_force_autostart_on(tmp_path, env):
+    _write(paths.app_config_path(), {"autostart": False})
+    startup = tmp_path / "Startup"; startup.mkdir()
+
+    res = migrate.run(tmp_path / "app", startup, kill_old=lambda: False)
+
+    assert res == {"stopped_old": False, "removed_lnk": False,
+                   "imported": False}
+    assert paths.load_config()["autostart"] is False
+
+
+def test_powershell_failure_prevents_marker(tmp_path, env, monkeypatch):
+    startup = tmp_path / "Startup"; startup.mkdir()
+
+    def failed(*_args, **_kwargs):
+        return subprocess.CompletedProcess(
+            [], 1, stdout=b"", stderr=b"WMI is unavailable")
+
+    monkeypatch.setattr(migrate.subprocess, "run", failed)
+
+    res = migrate.run(tmp_path / "app", startup)
+
+    assert res == {"stopped_old": False, "removed_lnk": False,
+                   "imported": False}
+    assert not _marker().exists()
+
+
 def test_shortcut_for_new_app_is_kept(tmp_path):
     startup = tmp_path / "Startup"; startup.mkdir()
     lnk = startup / "Ambilight.lnk"
@@ -374,6 +402,29 @@ def test_stop_old_engine_returns_false_without_processes():
     assert migrate.stop_old_engine(wait=0, _list=lambda: []) is False
 
 
+def test_stop_old_engine_waits_for_teardown_before_raising(tmp_path):
+    script = tmp_path / "old" / "ambilight.py"
+    script.parent.mkdir()
+    script.write_text("", encoding="utf-8")
+    calls = {"n": 0}
+    terminated = []
+
+    def alive(_pid):
+        calls["n"] += 1
+        return calls["n"] <= 3
+
+    res = migrate.stop_old_engine(
+        wait=0,
+        _list=lambda: [(4242, f'python "{script}"', None)],
+        _alive=alive,
+        _terminate=terminated.append,
+        _sleep=lambda _seconds: None,
+    )
+
+    assert res is True
+    assert terminated == [4242]
+
+
 def test_stop_old_engine_propagates_enumeration_failure():
     def broken():
         raise OSError("WMI is unavailable")
@@ -429,6 +480,21 @@ def test_script_dirs_skips_folder_without_script(tmp_path, env):
     (env.home / "Documents" / "ambilight").mkdir(parents=True)
 
     assert migrate._script_dirs("python -u ambilight.py") == []
+
+
+def test_no_targets_removes_stale_stop_flags(tmp_path, env, monkeypatch):
+    app = tmp_path / "app"; app.mkdir()
+    monkeypatch.setattr(migrate, "app_dir", lambda: app)
+    docs = env.home / "Documents" / "ambilight"
+    desktop = env.home / "Desktop" / "ambilight"
+    for directory in (docs, desktop, app):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "stop.flag").write_text("1", encoding="utf-8")
+
+    assert migrate.stop_old_engine(wait=0, _list=lambda: []) is False
+
+    for directory in (docs, desktop, app):
+        assert not (directory / "stop.flag").exists()
 
 
 def test_main_runs_migration_before_starting_app(monkeypatch):
