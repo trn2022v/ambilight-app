@@ -40,6 +40,8 @@ FRONT_POLL = 0.2
 FRONT_GAP = 1.0
 FRONT_BRIGHT_RANGE = (1, 100)
 FRONT_CT_RANGE = (2700, 6500)
+# Проверка после команды: свойство и допустимое расхождение.
+FRONT_READBACK = {"set_bright": ("bright", 0), "set_ct_abx": ("ct", 100)}
 
 
 try:  # when started in background stdout may be cp1251 or absent
@@ -715,14 +717,19 @@ def read_front(path):
 
 
 class FrontTcp:
-    """Одно долгоживущее TCP-соединение для команд переднего света.
+    """Одно TCP-соединение для команд переднего света (у лампы один слот).
 
-    Лампа лимитирует не команды, а новые TCP-соединения: после пары свежих
-    коннектов она перестаёт отвечать на TCP совсем. Поэтому здесь одно
-    соединение, которое живёт до первой ошибки. Каждая команда читает ответ
-    до ``}`` — это и есть проверка живости: запись в полузакрытый сокет
-    ошибки не даёт. При сбое/таймауте сокет закрывается, делается ровно один
-    повтор с новым соединением; дальше — молча ``False``.
+    Соединение живёт, пока идут команды; после паузы ``idle()`` отпускает
+    сокет, иначе даже ручной ``get_prop`` не сможет подключиться. Каждая
+    команда читает ответ до нужного ``id`` — это проверка живости: запись в
+    полузакрытый сокет ошибки не даёт. При сбое/таймауте сокет закрывается,
+    делается ровно один повтор с новым соединением; дальше — молча ``False``.
+
+    Команда считается применённой только после чтения значения обратно тем же
+    сокетом: лампа может ответить без ``error`` и молча не применить команду,
+    если в этот момент обрабатывала цветовой кадр. При расхождении команда
+    повторяется один раз через 300 мс и проверяется снова; иначе следующий
+    тик попробует ещё раз через секунду.
 
     Класс намеренно отдельный от ``Tcp``: цветовой путь и его fallback
     остаются как были.
@@ -762,29 +769,80 @@ class FrontTcp:
             if isinstance(obj, dict) and obj.get("id") == mid:
                 return line
 
+    def _send_once(self, method, params):
+        self.mid += 1
+        self.sock.sendall(jline({"id": self.mid, "method": method,
+                                 "params": params}))
+        reply = self._read_reply(self.mid)
+        if not reply:
+            raise OSError("empty reply")
+        return b'"error"' not in reply
+
+    def _read_prop(self, prop):
+        """Прочитать одно свойство тем же сокетом; исключение — сбой связи."""
+        self.mid += 1
+        self.sock.sendall(jline({"id": self.mid, "method": "get_prop",
+                                 "params": [prop]}))
+        reply = self._read_reply(self.mid)
+        if not reply:
+            raise OSError("empty reply")
+        obj = json.loads(reply.decode("utf-8", "replace"))
+        result = obj.get("result")
+        if not isinstance(result, list) or not result:
+            raise ValueError("no result")
+        return int(float(result[0]))
+
+    def _confirm(self, prop, target, tolerance):
+        """``True`` — совпало, ``False`` — нет, ``None`` — связь умерла."""
+        try:
+            value = self._read_prop(prop)
+        except (OSError, ValueError, TypeError):
+            self.close()
+            try:
+                self._connect()          # один реконнект, без повтора команды
+            except OSError:
+                pass
+            return None
+        return abs(value - int(target)) <= tolerance
+
     def send(self, method, params):
-        """Отправить команду; ``False`` — лампа не приняла/не ответила."""
+        """Отправить команду; ``False`` — лампа не приняла/не подтвердила."""
+        readback = FRONT_READBACK.get(method)
         for attempt in (0, 1):
             if self.sock is None:
                 try:
                     self._connect()
                 except OSError:
                     return False
-            self.mid += 1
-            payload = jline({"id": self.mid, "method": method,
-                             "params": params})
             try:
-                self.sock.sendall(payload)
-                reply = self._read_reply(self.mid)
-                if not reply:
-                    raise OSError("empty reply")
+                accepted = self._send_once(method, params)
             except OSError:
                 self.close()
                 if attempt:
                     return False
                 continue
             self.last_used = time.monotonic()
-            return b'"error"' not in reply
+            if not accepted or readback is None:
+                return accepted
+
+            prop, tolerance = readback
+            confirmed = self._confirm(prop, params[0], tolerance)
+            if confirmed is True:
+                return True
+            if confirmed is None:
+                return False                # сокет умер — тика хватит для повтора
+
+            # Лампа ответила, но значение не изменилось: один повтор + проверка.
+            time.sleep(0.3)
+            try:
+                accepted = self._send_once(method, params)
+            except OSError:
+                self.close()
+                return False
+            self.last_used = time.monotonic()
+            if not accepted:
+                return False
+            return self._confirm(prop, params[0], tolerance) is True
         return False
 
     def idle(self):

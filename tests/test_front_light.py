@@ -47,6 +47,8 @@ class LoopbackLamp:
     def __init__(self, engine, monkeypatch):
         self.received = []
         self.received_tcp = []
+        self.bright = 60
+        self.ct = 4000
         self.stop_event = threading.Event()
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp.bind(("127.0.0.1", 0))
@@ -113,10 +115,29 @@ class LoopbackLamp:
                 except ValueError:
                     continue
                 self.received_tcp.append((time.monotonic(), obj))
+                method = obj.get("method")
+                params = obj.get("params") or []
+                if method == "set_bright":
+                    try:
+                        self.bright = int(float(params[0]))
+                    except (IndexError, TypeError, ValueError):
+                        pass
+                elif method == "set_ct_abx":
+                    try:
+                        self.ct = int(float(params[0]))
+                    except (IndexError, TypeError, ValueError):
+                        pass
+                if method == "get_prop":
+                    values = []
+                    for prop in params:
+                        values.append({"bright": str(self.bright),
+                                       "ct": str(self.ct),
+                                       "power": "on"}.get(prop, "ok"))
+                    reply = {"id": obj.get("id"), "result": values}
+                else:
+                    reply = {"id": obj.get("id"), "result": ["ok"]}
                 try:
-                    conn.sendall((json.dumps(
-                        {"id": obj.get("id"), "result": ["ok"]})
-                        + "\r\n").encode())
+                    conn.sendall((json.dumps(reply) + "\r\n").encode())
                 except OSError:
                     break
 
@@ -376,9 +397,12 @@ def test_front_light_survives_a_failed_send():
 class ScriptedLamp:
     """Loopback TCP-лампа: отвечает заготовками и умеет рвать соединение."""
 
-    def __init__(self, *replies, close_after=None):
+    def __init__(self, *replies, close_after=None, ignore_first=()):
         self.script = list(replies)
         self.close_after = close_after
+        self.ignored = set(ignore_first)
+        self.bright = 60
+        self.ct = 4000
         self.connections = 0
         self.received = []
         self.stop_event = threading.Event()
@@ -389,6 +413,35 @@ class ScriptedLamp:
         self.sock.settimeout(0.1)
         self.port = self.sock.getsockname()[1]
         threading.Thread(target=self._accept_loop, daemon=True).start()
+
+    def _apply(self, obj):
+        method = obj.get("method")
+        params = obj.get("params") or []
+        if method in self.ignored:
+            self.ignored.remove(method)      # первый раз «приняла, но не меняет»
+            return
+        try:
+            if method == "set_bright":
+                self.bright = int(float(params[0]))
+            elif method == "set_ct_abx":
+                self.ct = int(float(params[0]))
+        except (IndexError, TypeError, ValueError):
+            pass
+
+    def _default_reply(self, obj):
+        if obj.get("method") != "get_prop":
+            return {"id": obj.get("id"), "result": ["ok"]}
+        values = []
+        for prop in obj.get("params") or []:
+            if prop == "bright":
+                values.append(str(self.bright))
+            elif prop == "ct":
+                values.append(str(self.ct))
+            elif prop == "power":
+                values.append("on")
+            else:
+                values.append("ok")
+        return {"id": obj.get("id"), "result": values}
 
     def _accept_loop(self):
         while not self.stop_event.is_set():
@@ -421,12 +474,17 @@ class ScriptedLamp:
                 except ValueError:
                     continue
                 self.received.append(obj)
+                self._apply(obj)
                 reply = (self.script.pop(0) if self.script
-                         else {"id": obj.get("id"), "result": ["ok"]})
-                if "id" not in reply:
+                         else self._default_reply(obj))
+                if "id" not in reply and "method" not in reply:
                     reply["id"] = obj.get("id")
                 try:
                     conn.sendall((json.dumps(reply) + "\r\n").encode())
+                    if "method" in reply:
+                        # уведомление props + отдельный ack, как у живой лампы
+                        conn.sendall((json.dumps(
+                            self._default_reply(obj)) + "\r\n").encode())
                 except OSError:
                     break
                 served += 1
@@ -458,7 +516,7 @@ def _wait(predicate, timeout=3.0):
 def test_front_tcp_reconnects_once_when_the_server_closes(tmp_path):
     import ambilight
 
-    lamp = ScriptedLamp(close_after=1)
+    lamp = ScriptedLamp(close_after=2)
     client = ambilight.FrontTcp("127.0.0.1", port=lamp.port)
     try:
         assert client.send("set_bright", [35, "smooth", 200]) is True
@@ -468,7 +526,7 @@ def test_front_tcp_reconnects_once_when_the_server_closes(tmp_path):
         assert client.send("set_ct_abx", [3200, "smooth", 200]) is True
         assert lamp.connections == 2  # ровно один реконнект
         assert [obj["method"] for obj in lamp.received] == [
-            "set_bright", "set_ct_abx"]
+            "set_bright", "get_prop", "set_ct_abx", "get_prop"]
     finally:
         client.close()
         lamp.close()
@@ -532,6 +590,48 @@ def test_front_tcp_releases_the_socket_when_idle(tmp_path):
         assert client.sock is None          # слот отпущен
         assert client.send("set_ct_abx", [3200, "smooth", 200]) is True
         assert lamp.connections == 2        # новое соединение после паузы
+    finally:
+        client.close()
+        lamp.close()
+
+def test_ct_change_is_confirmed_with_one_readback():
+    import ambilight
+
+    lamp = ScriptedLamp()
+    client = ambilight.FrontTcp("127.0.0.1", port=lamp.port)
+    try:
+        assert client.send("set_ct_abx", [5200, "smooth", 200]) is True
+        assert [obj["method"] for obj in lamp.received] == [
+            "set_ct_abx", "get_prop"]
+        assert lamp.received[1]["params"] == ["ct"]
+    finally:
+        client.close()
+        lamp.close()
+
+
+def test_ignored_ct_is_resent_and_confirmed():
+    import ambilight
+
+    lamp = ScriptedLamp(ignore_first=("set_ct_abx",))
+    client = ambilight.FrontTcp("127.0.0.1", port=lamp.port)
+    try:
+        assert client.send("set_ct_abx", [5200, "smooth", 200]) is True
+        assert [obj["method"] for obj in lamp.received] == [
+            "set_ct_abx", "get_prop", "set_ct_abx", "get_prop"]
+        assert lamp.ct == 5200
+    finally:
+        client.close()
+        lamp.close()
+
+
+def test_error_reply_is_not_resent():
+    import ambilight
+
+    lamp = ScriptedLamp({"error": {"code": -1, "message": "no"}})
+    client = ambilight.FrontTcp("127.0.0.1", port=lamp.port)
+    try:
+        assert client.send("set_ct_abx", [5200, "smooth", 200]) is False
+        assert [obj["method"] for obj in lamp.received] == ["set_ct_abx"]
     finally:
         client.close()
         lamp.close()
