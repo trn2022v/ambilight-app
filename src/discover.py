@@ -76,10 +76,13 @@ def probe(ip: str, timeout: float = 0.35) -> Lamp | None:
             except OSError:
                 pass
     info = parse_reply(raw)
-    model = info.get("model") or ""
-    if not model.startswith("lamp"):
+    model = info.get("model")
+    # Чужой ответ может прислать число вместо строки: это не лампа, и код
+    # не должен падать на нестроковом поле.
+    if not isinstance(model, str) or not model.startswith("lamp"):
         return None
-    return Lamp(ip, model, info.get("power", ""))
+    power = info.get("power")
+    return Lamp(ip, model, power if isinstance(power, str) else "")
 
 
 def find_lamps(
@@ -103,14 +106,17 @@ def find_lamps(
 
     def one(ip: str) -> Lamp | None:
         try:
-            return probe(ip, timeout=timeout)
+            lamp = probe(ip, timeout=timeout)
+            if isinstance(lamp, Lamp) and lamp.model.startswith("lamp"):
+                return lamp
         except Exception:
-            return None
+            pass
+        return None
 
     lamps: list[Lamp] = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for lamp in pool.map(one, hosts):
-            if lamp is not None and lamp.model.startswith("lamp"):
+            if lamp is not None:
                 lamps.append(lamp)
     return lamps
 
