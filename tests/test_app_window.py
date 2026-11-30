@@ -61,6 +61,9 @@ class FakeSupervisor:
     def stop(self):
         self.stopped = True
 
+    def shutdown(self):
+        self.stopped = True
+
     def status(self):
         return {"state": "stopped"}
 
@@ -416,6 +419,9 @@ def test_silent_saved_ip_offers_rediscovery_after_30_seconds(tmp_path):
         instance._clock = lambda: 200.0
         instance.set_status({"state": "connected"})
         assert instance._bad_since is None
+        assert instance.hint_var.get() == ""
+        assert str(instance.find_button.cget("default")) != "active"
+        assert instance._rediscovery_offered is False
     finally:
         instance.destroy()
 
@@ -480,7 +486,7 @@ def test_manual_ip_saves_any_device_and_warns_about_model(tmp_path, monkeypatch)
         instance.destroy()
 
 
-def test_manual_ip_lamp_model_has_no_warning_and_failed_probe_keeps_manual(
+def test_manual_ip_lamp_model_has_no_warning_and_failed_probe_still_saves(
         tmp_path, monkeypatch):
     instance = make_app(tmp_path, {})
     try:
@@ -494,11 +500,14 @@ def test_manual_ip_lamp_model_has_no_warning_and_failed_probe_keeps_manual(
         assert read_config(tmp_path)["ip"] == "192.168.1.60"
         assert instance.hint_var.get() == ""
 
+        # Лампа может быть ещё не включена: адрес всё равно сохраняется,
+        # модель пустая, предупреждения нет.
         monkeypatch.setattr(app_module, "probe_any", lambda ip: None)
         instance.manual_var.set("192.168.1.61")
         instance._submit_manual_ip()
-        assert read_config(tmp_path)["ip"] == "192.168.1.60"   # не сохранён
-        assert i18n.tr("not_found") in instance.status_var.get()
-        assert instance.manual_frame.winfo_manager() == "grid"
+        config = read_config(tmp_path)
+        assert config["ip"] == "192.168.1.61"
+        assert config["device_model"] == ""
+        assert instance.hint_var.get() == ""
     finally:
         instance.destroy()

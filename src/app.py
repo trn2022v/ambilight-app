@@ -587,7 +587,7 @@ class AmbilightApp:
                     self.pause_path.parent.mkdir(parents=True, exist_ok=True)
                     self.pause_path.write_text("1", encoding="utf-8")
                 if self._quitting:      # вышли, пока шёл перезапуск
-                    self.supervisor.stop()
+                    self.supervisor.shutdown()
         except Exception as exc:
             error = str(exc) or exc.__class__.__name__
         self._actions.put(("restart_done", error))
@@ -628,6 +628,13 @@ class AmbilightApp:
         """
         if not self.settings.ip.strip() or state not in BAD_IP_STATES:
             self._bad_since = None
+            if self._rediscovery_offered:
+                self._rediscovery_offered = False
+                self.hint_var.set("")
+                try:
+                    self.find_button.configure(default="normal")
+                except tk.TclError:
+                    pass
             return
         now = self._clock()
         if self._bad_since is None:
@@ -640,8 +647,8 @@ class AmbilightApp:
         self._rediscovery_offered = True
         self.hint_var.set(i18n.tr("lan_hint"))
         try:
+            # без focus_set(): он выдёргивал курсор из поля ручного IP
             self.find_button.configure(default="active")
-            self.find_button.focus_set()
         except tk.TclError:
             pass
 
@@ -747,9 +754,9 @@ class AmbilightApp:
             return
         lamp = probe_any(ip)
         if lamp is None:
-            self.status_var.set("● " + i18n.tr("not_found"))
-            self.hint_var.set(i18n.tr("lan_hint"))
-            self._show_manual_entry()
+            # Лампа может быть ещё не включена: сохраняем введённое, модель
+            # неизвестна, предупреждения нет — пусть движок попробует позже.
+            self._use_lamp(discover.Lamp(ip, "", ""))
             return
         self._use_lamp(lamp)
         if not lamp.model.startswith("lamp"):
@@ -972,7 +979,7 @@ class AmbilightApp:
         self._quitting = True
         self._cancel_jobs()
         try:
-            self.supervisor.stop()
+            self.supervisor.shutdown()
         except Exception:
             pass
         self._stop_tray()

@@ -34,6 +34,8 @@ class Supervisor:
         self.pause_path = Path(pause_path)
         self._proc: subprocess.Popen | None = None
         self._stopped = False
+        self._shutdown = False
+        self._last: dict | None = None
         # статус читает таймер окна, а start/stop — поток интерфейса
         self._lock = threading.RLock()
 
@@ -65,6 +67,8 @@ class Supervisor:
         а унаследованный пайп мог бы забиться и остановить его.
         """
         with self._lock:
+            if self._shutdown:
+                return
             if self.is_running():
                 return
             self._proc = None
@@ -136,11 +140,25 @@ class Supervisor:
     def restart(self) -> None:
         """Погасить движок (с тёплым кадром) и запустить заново."""
         with self._lock:
+            if self._shutdown:
+                return
             self.stop()
             self.start()
 
+    def shutdown(self, timeout: float = 5.0) -> None:
+        """Остановить движок навсегда: после этого ``start``/``restart`` — no-op.
+
+        Нужен выходу окна: поток перезапуска мог уже пройти свою проверку
+        ``_quitting``, и без этого флага он поднял бы движок после закрытия
+        программы (у движка свой мьютекс, GUI его уже не остановит).
+        """
+        with self._lock:
+            self._shutdown = True
+            self._stopped = True
+            self.stop(timeout=timeout)
+
     def status(self) -> dict:
-        """Статус движка для окна.
+        """Статус движка для окна; никогда не ждёт блокировку.
 
         Свежий (не старше :data:`STATUS_MAX_AGE`) ``status.json`` отдаётся
         как есть. Живой процесс без свежего файла — ``starting`` (первый
@@ -148,21 +166,32 @@ class Supervisor:
         Мёртвый процесс — ``crashed``, если его не гасили намеренно;
         после :meth:`stop` — ``stopped``. Прочие ключи из файла (``ts``,
         ``ip``, ``udp``, ``last_frame_ts``, ``error``) сохраняются.
+
+        Пока ``restart`` держит блокировку (до ~6 с), таймер окна не должен
+        замирать: занятая блокировка отдаёт последний известный статус, а
+        если его ещё не было — ``starting``.
         """
-        with self._lock:
+        if not self._lock.acquire(blocking=False):
+            cached = self._last
+            return dict(cached) if cached is not None else {"state": "starting"}
+        try:
             payload = self._read_status()
             if self._stopped:
                 state = "stopped"
             elif self.is_running():
                 if payload is not None and self._fresh(payload):
-                    return payload
+                    self._last = dict(payload)
+                    return dict(payload)
                 state = "starting"
             else:
                 state = "crashed"
             result = {"state": state}
             if payload:
                 result.update({k: v for k, v in payload.items() if k != "state"})
-            return result
+            self._last = dict(result)
+            return dict(result)
+        finally:
+            self._lock.release()
 
     def _read_status(self) -> dict | None:
         """Содержимое status.json или None, если файла нет/он битый."""

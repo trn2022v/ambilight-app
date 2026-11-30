@@ -7,6 +7,7 @@
 import json
 import os
 import sys
+import threading
 import time
 
 import pytest
@@ -91,6 +92,62 @@ def test_stop_when_not_running_is_noop(tmp_path):
     sup.stop()
     assert not sup.is_running()
     sup.stop()                      # повторная остановка тоже не ошибка
+
+
+def test_status_does_not_wait_for_a_held_lock(tmp_path):
+    """Таймер окна не замирает, пока restart держит блокировку."""
+    sup = make_supervisor(tmp_path)
+    cached = sup.status()           # без процесса — crashed, кладём в кэш
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold_lock():
+        with sup._lock:
+            held.set()
+            release.wait(2)
+
+    thread = threading.Thread(target=hold_lock)
+    thread.start()
+    try:
+        assert held.wait(2)
+        began = time.monotonic()
+        data = sup.status()
+        elapsed = time.monotonic() - began
+    finally:
+        release.set()
+        thread.join(2)
+
+    assert elapsed < 0.2
+    assert data == cached
+
+
+def test_status_without_cache_while_lock_is_held_is_starting(tmp_path):
+    sup = make_supervisor(tmp_path)
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold_lock():
+        with sup._lock:
+            held.set()
+            release.wait(2)
+
+    thread = threading.Thread(target=hold_lock)
+    thread.start()
+    try:
+        assert held.wait(2)
+        assert sup.status() == {"state": "starting"}
+    finally:
+        release.set()
+        thread.join(2)
+
+
+def test_shutdown_prevents_later_start_and_restart(tmp_path):
+    sup = make_supervisor(tmp_path)
+    sup.shutdown()
+    sup.start()
+    sup.restart()
+    assert not sup.is_running()
+    assert not sup.log_path.exists()      # процесс так и не был запущен
 
 
 def test_status_starting_until_engine_writes_first_status(tmp_path):
