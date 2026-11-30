@@ -1,4 +1,6 @@
 import json
+import os
+import time
 from pathlib import Path
 
 import pytest
@@ -91,3 +93,19 @@ def test_save_front_writes_atomic_json(tmp_path):
     assert json.loads(target.read_text(encoding="utf-8")) == {
         "bright": 42, "ct": 4100}
     assert not list(target.parent.glob(".*.tmp"))
+
+def test_save_front_sweeps_only_stale_temps(tmp_path):
+    target = tmp_path / "front.json"
+    stale = tmp_path / ".front.json.old.tmp"
+    fresh = tmp_path / ".front.json.active.tmp"
+    stale.write_text("x", encoding="utf-8")
+    fresh.write_text("x", encoding="utf-8")
+    old = time.time() - 120
+    os.utime(stale, (old, old))
+
+    paths.save_front(target, 50, 4000)
+
+    assert not stale.exists()            # брошенный больше минуты — убран
+    assert fresh.exists()                # свежий не трогаем
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "bright": 50, "ct": 4000}

@@ -873,6 +873,7 @@ def test_language_switch_and_settings_do_not_restart_the_tray(tmp_path,
     try:
         assert instance._start_tray() is True
         icon = instance._tray_icon
+        icon.title = "old"
         open_item = menu_items[0]
         assert open_item.text(None) == i18n.tr("open")
 
@@ -880,6 +881,7 @@ def test_language_switch_and_settings_do_not_restart_the_tray(tmp_path,
         assert instance._tray_icon is icon          # тот же значок
         assert stopped == []                        # не перезапускали
         assert open_item.text(None) == "Open"       # подпись живая
+        assert icon.title == i18n.tr("app_title")   # и подсказка тоже
 
         instance.zones_var.set(1)                   # настройка — не трей
         assert instance._tray_icon is icon
@@ -936,6 +938,13 @@ def test_front_write_failure_is_retried_once_and_never_shown(tmp_path,
 
         assert len(calls) == 2                # ровно один повтор
         assert instance._front_retry_job is None
+
+        # Третьего вызова быть не должно: после второго сбоя молчим.
+        quiet_until = time.monotonic() + 0.3
+        while time.monotonic() < quiet_until:
+            instance.root.update()
+            time.sleep(0.01)
+        assert len(calls) == 2
         assert instance._error is None
         assert "WinError" not in instance.status_var.get()
     finally:
@@ -963,5 +972,31 @@ def test_custom_front_path_is_passed_to_the_engine(tmp_path):
     try:
         command = instance.supervisor.command()
         assert command[command.index("--front-file") + 1] == str(custom)
+    finally:
+        instance.destroy()
+
+def test_seed_write_failure_is_retried_once(tmp_path, monkeypatch):
+    """Сбой первого заполнения front.json не оставляет свет неприменённым."""
+    real = app_module.paths.save_front
+    calls = []
+
+    def flaky(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise PermissionError("locked")
+        real(*args)
+
+    monkeypatch.setattr(app_module.paths, "save_front", flaky)
+    instance = make_app(tmp_path, {"ip": "192.168.1.10",
+                                   "front_bright": 33, "front_ct": 4800})
+    try:
+        deadline = time.monotonic() + 3.0
+        while len(calls) < 2 and time.monotonic() < deadline:
+            instance.root.update()
+            time.sleep(0.01)
+
+        assert len(calls) == 2
+        assert json.loads((tmp_path / "front.json").read_text(
+            encoding="utf-8")) == {"bright": 33, "ct": 4800}
     finally:
         instance.destroy()

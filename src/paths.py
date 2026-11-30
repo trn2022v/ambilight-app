@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 
 APP_NAME = "Ambilight"
@@ -60,6 +61,29 @@ def front_file_path(status_path: str | Path) -> Path:
     return Path(status_path).parent / "front.json"
 
 
+def _sweep_front_temps(path: Path, max_age: float = 60.0) -> None:
+    """Убрать брошенные ``.front.json.*.tmp`` старше минуты.
+
+    Упавший процесс (или занятый файл) мог оставить временный файл рядом;
+    сам он уже не нужен. Свежие не трогаем — возможно, это активная запись
+    другого экземпляра.
+    """
+    prefix, suffix = f".{path.name}.", ".tmp"
+    cutoff = time.time() - max_age
+    try:
+        entries = list(path.parent.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if not (entry.name.startswith(prefix) and entry.name.endswith(suffix)):
+            continue
+        try:
+            if entry.stat().st_mtime < cutoff:
+                entry.unlink()
+        except OSError:
+            continue
+
+
 def save_front(path: str | Path, bright: int, ct: int) -> None:
     """Записать яркость/температуру переднего света.
 
@@ -70,6 +94,7 @@ def save_front(path: str | Path, bright: int, ct: int) -> None:
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    _sweep_front_temps(path)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.",
                                suffix=".tmp")
     try:

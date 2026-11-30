@@ -656,7 +656,8 @@ class AmbilightApp:
                                      else PALETTE["border"]),
                 highlightcolor=(PALETTE["accent"] if selected
                                 else PALETTE["border"]),
-                selectcolor=PALETTE["accent"])
+                selectcolor=(PALETTE["accent"] if selected
+                             else PALETTE["bg"]))
 
     def _paint_zone_radios(self) -> None:
         selected = self._int_value(self.zones_var, self.settings.zones)
@@ -739,7 +740,8 @@ class AmbilightApp:
             variable.trace_add("write", self._on_front_change)
         self.hint_var.trace_add("write", self._hint_changed)
         self.language_var.trace_add("write", self._on_language_change)
-        self._write_front_file()
+        if not self._write_front_file() and not self._quitting:
+            self._schedule_front_retry()
         self._built = True
 
     # --- настройки -------------------------------------------------------
@@ -873,6 +875,13 @@ class AmbilightApp:
         self._front_job = self._after(FRONT_WRITE_DELAY_MS,
                                       self._flush_front_write)
 
+    def _schedule_front_retry(self) -> None:
+        """Один отложенный повтор записи после временного сбоя."""
+        if self._front_retry_job is not None:
+            self._cancel(self._front_retry_job)
+        self._front_retry_job = self._after(FRONT_RETRY_DELAY_MS,
+                                            self._retry_front_write)
+
     def _flush_front_write(self) -> None:
         """Записать текущие значения сейчас; при сбое — одна тихая попытка."""
         for attr in ("_front_job", "_front_retry_job"):
@@ -881,8 +890,7 @@ class AmbilightApp:
                 self._cancel(job)
                 setattr(self, attr, None)
         if not self._write_front_file() and not self._quitting:
-            self._front_retry_job = self._after(FRONT_RETRY_DELAY_MS,
-                                                self._retry_front_write)
+            self._schedule_front_retry()
 
     def _retry_front_write(self) -> None:
         """Единственный повтор; второй сбой оставляет прошлый хороший файл."""
@@ -1007,14 +1015,14 @@ class AmbilightApp:
         self._hint_key = key
         self.hint_var.set(i18n.tr(key) if key else text)
 
-    def _set_error(self, text: str = "", *, key: str | None = None) -> None:
+    def _set_error(self, text: str = "") -> None:
         """Показать текст ошибки, переживающий следующий опрос статуса.
 
-        Если ошибка — это известная строка интерфейса, хранится её ключ:
-        при смене языка она перерисуется на новом. Сырые сообщения ОС
-        (``WinError``) показываются как есть.
+        Сырые сообщения ОС (``WinError``) показываются как есть. Пустой
+        текст означает штатную «не найдено» — она хранится как ключ i18n и
+        перерисуется на новом языке вместе с окном.
         """
-        self._error_key = key or (None if text else "not_found")
+        self._error_key = None if text else "not_found"
         self._error_text = text or None
         self._error = self._error_message()
         if hasattr(self, "status_var"):
@@ -1122,6 +1130,7 @@ class AmbilightApp:
             self.pause_button.configure(text=self._pause_text())
         if self._tray_icon is not None:
             try:
+                self._tray_icon.title = i18n.tr("app_title")
                 self._tray_icon.update_menu()
             except Exception:
                 pass

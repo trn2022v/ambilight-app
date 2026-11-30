@@ -12,6 +12,8 @@ import threading
 import time
 from pathlib import Path
 
+import paths
+
 STATUS_MAX_AGE = 10.0        # старше — верить статусу нельзя
 WARM_GRACE = 1.0             # сколько ждём, пока движок применит тёплый
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -34,7 +36,7 @@ class Supervisor:
         self.status_path = Path(status_path)
         self.pause_path = Path(pause_path)
         self.front_path = (Path(front_path) if front_path is not None
-                           else self.status_path.parent / "front.json")
+                           else paths.front_file_path(self.status_path))
         self._proc: subprocess.Popen | None = None
         self._stopped = False
         self._shutdown = False
