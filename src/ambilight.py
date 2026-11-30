@@ -1,0 +1,1076 @@
+﻿# -*- coding: utf-8 -*-
+"""
+Ambilight для Yeelight Screen Light Bar Pro (lamp15 / YLTD003).
+
+Цвета идут по UDP-сессии (порт 55444) — так же, как в Razer Chroma:
+без квоты, 15 кадров в секунду. Основной белый свет не трогается.
+"""
+import argparse
+import ctypes
+import ctypes.wintypes as wt
+import json
+import math
+import os
+import socket
+import sys
+import threading
+import time
+import traceback
+
+import mss
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONFIG = os.path.join(HERE, "config.json")
+PIDFILE = os.path.join(HERE, "ambilight.pid")
+TCP_PORT = 55443
+UDP_PORT = 55444
+WARM = 0xFFD6AA
+
+
+try:  # when started in background stdout may be cp1251 or absent
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+
+def jline(obj):
+    return (json.dumps(obj, separators=(",", ":")) + "\r\n").encode()
+
+
+def _log_crash(exc_type, exc, tb):
+    """Падение должно оставлять след.
+
+    При автозапуске из Startup у pythonw нет stdout, поэтому traceback
+    раньше пропадал целиком — скрипт просто тихо исчезал. Но в консоли
+    traceback должен остаться на экране: иначе падение выглядит как
+    штатная остановка.
+    """
+    try:
+        with open(os.path.join(HERE, "ambilight-error.log"), "a", encoding="utf-8") as f:
+            f.write("\n=== %s ===\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
+            traceback.print_exception(exc_type, exc, tb, file=f)
+    except OSError:
+        pass
+    if sys.stderr is not None:
+        try:
+            sys.__excepthook__(exc_type, exc, tb)
+        except Exception:
+            pass
+
+
+sys.excepthook = _log_crash
+
+
+# ---------- ловим выключение компьютера ----------
+_shutdown = {"hwnd": None, "proc": None, "thread": None}
+
+
+_shutting_down = False
+
+
+def start_shutdown_watcher(on_shutdown):
+    """Скрытое окно, которое получает WM_QUERYENDSESSION при выключении ПК.
+
+    Окно и цикл сообщений должны жить в одном потоке — иначе сообщения
+    уходят в очередь другого потока и не обрабатываются.
+    """
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+
+    WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+
+    class WNDCLASSW(ctypes.Structure):
+        _fields_ = [("style", wt.UINT), ("lpfnWndProc", WNDPROC),
+                    ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
+                    ("hInstance", wt.HINSTANCE), ("hIcon", wt.HICON),
+                    ("hCursor", wt.HANDLE), ("hbrBackground", wt.HBRUSH),
+                    ("lpszMenuName", wt.LPCWSTR), ("lpszClassName", wt.LPCWSTR)]
+
+    class MSG(ctypes.Structure):
+        _fields_ = [("hwnd", wt.HWND), ("message", wt.UINT), ("wParam", wt.WPARAM),
+                    ("lParam", wt.LPARAM), ("time", wt.DWORD), ("pt", wt.POINT)]
+
+    user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    kernel32.GetModuleHandleW.restype = wt.HMODULE
+    user32.CreateWindowExW.argtypes = [
+        wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID]
+    user32.CreateWindowExW.restype = wt.HWND
+    user32.GetMessageW.argtypes = [ctypes.POINTER(MSG), wt.HWND, wt.UINT, wt.UINT]
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(MSG)]
+
+    def wndproc(hwnd, msg, wparam, lparam):
+        if msg in (0x0011, 0x0016):          # WM_QUERYENDSESSION / WM_ENDSESSION
+            threading.Thread(target=on_shutdown, daemon=True).start()
+            return 1 if msg == 0x0011 else 0
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    ready = threading.Event()
+
+    def worker():
+        proc = WNDPROC(wndproc)
+        wc = WNDCLASSW()
+        wc.lpfnWndProc = proc
+        wc.hInstance = kernel32.GetModuleHandleW(None)
+        wc.lpszClassName = "AmbilightShutdownWatcher"
+        user32.RegisterClassW(ctypes.byref(wc))
+        hwnd = user32.CreateWindowExW(0, wc.lpszClassName, "watcher", 0, 0, 0, 0, 0,
+                                      None, None, wc.hInstance, None)
+        _shutdown.update(hwnd=hwnd, proc=proc)
+        ready.set()
+
+        m = MSG()
+        while user32.GetMessageW(ctypes.byref(m), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(m))
+            user32.DispatchMessageW(ctypes.byref(m))
+
+    threading.Thread(target=worker, daemon=True).start()
+    ready.wait(3)
+    return _shutdown.get("hwnd")
+
+
+def _fire(ip, method, params, timeout=1.0):
+    """Одна команда по TCP отдельным сокетом — без общего состояния."""
+    try:
+        s = socket.create_connection((ip, TCP_PORT), timeout=timeout)
+    except OSError:
+        return False
+    try:
+        s.settimeout(timeout)
+        s.sendall(jline({"id": 1, "method": method, "params": params}))
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def shutdown_off(ip, udp=None, tcp=None, both=True):
+    """Гасим лампу: закрываем UDP-сессию, затем командуем по TCP."""
+    global _shutting_down
+    _shutting_down = True
+
+    # пока жива UDP-сессия, TCP игнорируется — закрываем и даём лампе отпустить
+    try:
+        if udp is not None:
+            udp.close()
+    except Exception:
+        pass
+    try:
+        if tcp is not None:
+            tcp.close()
+    except Exception:
+        pass
+    time.sleep(0.5)
+
+    # мягко: одно соединение, две команды, пауза — иначе лампа уходит в блокировку
+    for _ in range(3):
+        try:
+            s = socket.create_connection((ip, TCP_PORT), timeout=2)
+        except OSError:
+            time.sleep(0.7)
+            continue
+        try:
+            s.settimeout(1.5)
+            s.sendall(jline({"id": 1, "method": "bg_set_power", "params": ["off", "sudden", 0]}))
+            if both:
+                s.sendall(jline({"id": 2, "method": "set_power", "params": ["off", "sudden", 0]}))
+        except OSError:
+            pass
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
+        time.sleep(0.8)
+
+
+# ---------- TCP: команды и состояние ----------
+class Tcp:
+    def __init__(self, ip):
+        self.ip = ip
+        self.mid = 1
+        self.sock = None
+        # лампа может быть выключена на момент старта: не падаем, а
+        # подключаемся по первой команде
+        try:
+            self._connect()
+        except OSError:
+            pass
+
+    def _connect(self):
+        self.sock = socket.create_connection((self.ip, TCP_PORT), timeout=3)
+        self.sock.setblocking(False)
+        return self.sock
+
+    def drain(self):
+        if self.sock is None:
+            return
+        try:
+            while True:
+                if not self.sock.recv(16384):
+                    break
+        except (BlockingIOError, OSError):
+            pass
+
+    def cmd(self, method, params):
+        self.mid += 1
+        data = jline({"id": self.mid, "method": method, "params": params})
+        for attempt in (0, 1):
+            if self.sock is None:
+                try:
+                    self._connect()
+                except OSError:
+                    return False
+            try:
+                self.drain()
+                self.sock.setblocking(True)
+                self.sock.settimeout(1.5)
+                self.sock.sendall(data)
+                return True
+            except OSError:
+                try:
+                    self.sock.close()
+                except OSError:
+                    pass
+                self.sock = None
+            finally:
+                if self.sock is not None:
+                    try:
+                        self.sock.setblocking(False)
+                    except OSError:
+                        pass
+        return False
+
+    def close(self):
+        try:
+            if self.sock is not None:
+                self.sock.close()
+        except OSError:
+            pass
+
+
+# ---------- UDP: поток без квоты ----------
+class Udp:
+    """Сессия как у Chroma: udp_sess_new -> token -> поток bg_set_scene."""
+
+    def __init__(self, ip):
+        self.addr = (ip, UDP_PORT)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.settimeout(2.5)
+        self.token = None
+        self.mid = 1
+        self.last_keepalive = 0.0
+        self.pending = False
+        self.pending_since = 0.0
+        self.fail_since = 0.0
+        self.open()
+
+    def open(self, timeout=3.0):
+        self.mid += 1
+        try:
+            self.sock.sendto(jline({"id": self.mid, "method": "udp_sess_new", "params": []}),
+                             self.addr)
+        except OSError:
+            # сеть ещё не поднялась (например, старт раньше Wi-Fi) — не падаем
+            self.token = None
+            return False
+        self.sock.settimeout(timeout)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                data, _ = self.sock.recvfrom(4096)
+            except OSError:
+                # socket.timeout — лампа молчит; 10054 — ICMP «порт закрыт».
+                # И то и другое значит «сессии нет», а не «упасть».
+                break
+            try:
+                obj = json.loads(data.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            token = obj.get("params", {}).get("token")
+            if token:
+                self.token = token
+                self.pending = False
+                self.keepalive()
+                return True
+        self.token = None
+        return False
+
+    def request(self):
+        """Попросить новую сессию, не дожидаясь ответа (цикл не встаёт)."""
+        self.mid += 1
+        try:
+            self.sock.sendto(jline({"id": self.mid, "method": "udp_sess_new", "params": []}),
+                             self.addr)
+        except OSError:
+            return False
+        self.pending = True
+        self.pending_since = time.time()
+        return True
+
+    def poll(self):
+        """Неблокирующе проверить, не пришёл ли токен.
+
+        Лампа может ответить и через несколько секунд — ждать её внутри
+        кадра нельзя, поэтому ответ забираем по одному recvfrom за кадр.
+        """
+        if not self.pending:
+            return False
+        got = False
+        try:
+            self.sock.setblocking(False)
+            while True:
+                try:
+                    data, _ = self.sock.recvfrom(4096)
+                except (BlockingIOError, OSError):
+                    break
+                try:
+                    obj = json.loads(data.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                token = obj.get("params", {}).get("token")
+                if token:
+                    self.token = token
+                    self.pending = False
+                    self.keepalive()
+                    got = True
+                    break
+        finally:
+            try:
+                self.sock.setblocking(True)
+                self.sock.settimeout(2.5)
+            except OSError:
+                self.pending = False
+        if not got and time.time() - self.pending_since > 30.0:
+            self.pending = False          # лампа молчит — новую попытку по таймеру
+        return got
+
+    def reopen(self):
+        """Поднять сессию заново, не блокируя рабочий цикл.
+
+        Сокет пересоздаём всегда: лампа игнорирует udp_sess_new с порта,
+        за которым уже числится сессия, и отпускает старую только по таймауту.
+        """
+        self.token = None
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.settimeout(2.5)
+        return self.request()
+
+    def _send(self, method, params):
+        if _shutting_down:
+            return False
+        self.mid += 1
+        packet = jline({"id": self.mid, "method": method,
+                        "params": params, "token": self.token})
+        try:
+            self.sock.sendto(packet, self.addr)
+            self.fail_since = 0.0
+            return True
+        except OSError:
+            # сеть отвалилась (WinError 10051 и подобные). Сессию сразу не
+            # выбрасываем: короткий сбой проходит сам, а токен на лампе ещё
+            # жив. Если ошибки идут дольше 3 с, main попросит новую сессию.
+            if not self.fail_since:
+                self.fail_since = time.time()
+            return False
+
+    def frame(self, r, g, b, bright):
+        rgb = (int(r) << 16) | (int(g) << 8) | int(b)
+        ok = self._send("bg_set_scene", ["color", rgb, int(bright)])
+        if time.time() - self.last_keepalive > 9:
+            self.keepalive()
+        return ok
+
+    def sides(self, left, right):
+        self.segments([left, right])
+
+    def segments(self, colors):
+        """Левая, средняя, правая… — столько цветов, сколько зон."""
+        return self._send("set_segment_rgb",
+                          [(int(c[0]) << 16) | (int(c[1]) << 8) | int(c[2]) for c in colors])
+
+    def bright(self, value):
+        return self._send("bg_set_bright", [int(value), "sudden", 0])
+
+    def power(self, on=True):
+        return self._send("bg_set_power", ["on" if on else "off", "sudden", 0])
+
+    def keepalive(self):
+        self.last_keepalive = time.time()
+        return self._send("udp_sess_keep_alive", ["keeplive_interval", "10"])
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+# ---------- цвет ----------
+def _sel(small, rows, cols, mask=None):
+    """Пиксели зоны как плоский массив BGR.
+
+    Обычные зоны — прямоугольник срезом (дешевле булевой маски), края —
+    булева маска: «рамка» не описывается прямоугольником.
+    """
+    if mask is not None:
+        sel = small[mask]
+        if sel.size == 0:
+            sel = small
+        return sel[:, :3].astype(np.float32)          # BGR
+    sel = small[rows[0]:rows[1], cols[0]:cols[1]]
+    if sel.size == 0:
+        sel = small
+    return sel.reshape(-1, 4)[:, :3].astype(np.float32)          # BGR
+
+
+def _mean_rgb(small, rows, cols, mask=None):
+    """Средний цвет — только для оценки яркости."""
+    bgr = _sel(small, rows, cols, mask)
+    lin = np.power(bgr / 255.0, 2.2)
+    rgb = np.power(lin.mean(axis=0), 1 / 2.2)[::-1] * 255.0
+    return rgb
+
+
+def _mean_luma(stats, rows, cols, mask=None):
+    bgr = _take(stats[0], rows, cols, mask).reshape(-1, 3)
+    if bgr.size == 0:
+        return 0.0
+    return 0.114 * bgr[:, 0].mean() + 0.587 * bgr[:, 1].mean() + 0.0722 * bgr[:, 2].mean()
+
+
+def _frame_stats(small):
+    """Всё, что не зависит от зон, считается один раз на кадр.
+
+    Раньше max/min/насыщенность/оттенок пересчитывались для каждой зоны
+    заново — по одним и тем же пикселям, три раза.
+    """
+    bgr = small[..., :3].astype(np.float32)          # BGR, (h, w, 3)
+    b, g, r = bgr[..., 0], bgr[..., 1], bgr[..., 2]
+    # max/min по последней оси у numpy медленные (reduce по 3 элементам);
+    # два элементных максимума дают те же числа в разы дешевле
+    mx = np.maximum(np.maximum(b, g), r)
+    mn = np.minimum(np.minimum(b, g), r)
+    diff = mx - mn
+    sat = np.where(mx > 0, diff / np.maximum(mx, 1.0), 0.0)
+    vivid = (mx > 30) & (sat > 0.25)
+
+    h = np.zeros_like(mx)
+    m = diff > 0
+    i1 = m & (mx == r)
+    h[i1] = ((g[i1] - b[i1]) / diff[i1]) % 6
+    i2 = m & (mx == g) & ~i1
+    h[i2] = (b[i2] - r[i2]) / diff[i2] + 2
+    i3 = m & (mx == b) & ~i1 & ~i2
+    h[i3] = (r[i3] - g[i3]) / diff[i3] + 4
+    h *= 60.0
+
+    return bgr, vivid, sat * mx, (h // 10).astype(np.int16) % 36
+
+
+def _take(arr, rows, cols, mask):
+    if mask is not None:
+        sel = arr[mask]
+    else:
+        sel = arr[rows[0]:rows[1], cols[0]:cols[1]]
+    if sel.size == 0:
+        sel = arr
+    return sel
+
+
+def _dominant_rgb(stats, rows, cols, mask=None):
+    """Самый выраженный цвет зоны, без смешивания в серо-бурое.
+
+    Берём только насыщенные и не тёмные пиксели, строим гистограмму оттенка
+    и возвращаем средний цвет самого частого оттенка. Если таких пикселей
+    почти нет — зона считается тёмной.
+    """
+    bgr_all, vivid_all, w_all, bins_all = stats
+    bgr = _take(bgr_all, rows, cols, mask).reshape(-1, 3)
+    vivid = _take(vivid_all, rows, cols, mask).reshape(-1)
+    if bgr.size == 0:
+        return np.zeros(3)
+
+    frac = float(vivid.mean()) if vivid.size else 0.0
+    if vivid.sum() < 5 or frac < 0.004:
+        return np.zeros(3)
+
+    w = _take(w_all, rows, cols, mask).reshape(-1)
+    bins = _take(bins_all, rows, cols, mask).reshape(-1)
+
+    wv = w[vivid]
+    hist = np.bincount(bins[vivid], weights=wv, minlength=36)
+    peak = int(hist.argmax())
+    in_peak = bins[vivid] == peak
+    ww = wv[in_peak]
+    col_bgr = (bgr[vivid][in_peak] * ww[:, None]).sum(axis=0) / ww.sum()
+    rgb = col_bgr[::-1]
+    # чем меньше «живых» пикселей, тем темнее зона
+    return rgb * (frac ** 0.5)
+
+
+_PLAN_CACHE = {}
+
+
+def _build_plan(monitor, mode, top_frac, zones):
+    """Геометрия кадра считается один раз, а не каждый кадр.
+
+    Зона — это (строки, колонки, маска). Для обычных режимов хватает среза,
+    для "edge" нужна маска: «рамка» прямоугольником не описывается.
+    """
+    region = monitor
+    if mode == "top":
+        region = {"top": monitor["top"], "left": monitor["left"],
+                  "width": monitor["width"],
+                  "height": max(1, int(monitor["height"] * top_frac))}
+
+    h2 = (int(region["height"]) + 7) // 8
+    w2 = (int(region["width"]) + 7) // 8
+    full = ((0, h2), (0, w2))
+
+    if mode == "edge":
+        by, bx = max(1, h2 // 6), max(1, w2 // 6)
+        base = np.ones((h2, w2), dtype=bool)
+        base[by:h2 - by, bx:w2 - bx] = False
+        if zones <= 1:
+            return region, [full + (base,)]
+        rects = []
+        for i in range(zones):
+            x0 = int(w2 * i / zones)
+            x1 = int(w2 * (i + 1) / zones)
+            m = base.copy()
+            m[:, :x0] = False
+            m[:, x1:] = False
+            if m.sum() < 10:
+                m = base
+            rects.append(full + (m,))
+        return region, rects
+
+    if zones <= 1:
+        return region, [full + (None,)]
+
+    rects = []
+    for i in range(zones):
+        x0 = int(w2 * i / zones)
+        x1 = int(w2 * (i + 1) / zones)
+        if (x1 - x0) * h2 < 10:
+            rects.append(full + (None,))
+        else:
+            rects.append(((0, h2), (x0, x1), None))
+    return region, rects
+
+
+def grab_zones(sct, monitor, mode, top_frac, zones):
+    key = (monitor.get("left"), monitor.get("top"), monitor.get("width"),
+           monitor.get("height"), mode, round(float(top_frac), 4), int(zones))
+    plan = _PLAN_CACHE.get(key)
+    if plan is None:
+        plan = _build_plan(monitor, mode, top_frac, zones)
+        _PLAN_CACHE[key] = plan
+    region, rects = plan
+
+    shot = sct.grab(region)
+    arr = np.frombuffer(shot.raw, dtype=np.uint8).reshape(shot.height, shot.width, 4)
+    small = arr[::8, ::8]
+
+    stats = _frame_stats(small)
+    cols, lums = [], []
+    for rows, zcols, mask in rects:
+        cols.append(_dominant_rgb(stats, rows, zcols, mask))
+        lums.append(_mean_luma(stats, rows, zcols, mask))
+    return cols, lums
+
+
+def luma(c):
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+
+
+def boost(c, k):
+    mx, mn = max(c), min(c)
+    if mx <= 0:
+        return c
+    sat = (mx - mn) / mx
+    if sat < 1e-3:
+        return c
+    mid = (mx + mn) / 2
+    scale = min(1.0, sat * k) / sat
+    return [mid + (x - mid) * scale for x in c]
+
+
+def clamp(c):
+    return [min(255, max(0, int(x))) for x in c]
+
+
+def scale_ratio(cols):
+    """Самая яркая зона — 255, тёмная остаётся тёмной, вплоть до нуля."""
+    mx = max((max(c) for c in cols), default=0)
+    if mx < 8:
+        return [[0, 0, 0] for _ in cols]
+    return [[max(0, min(255, int(x * 255.0 / mx))) for x in c] for c in cols]
+
+
+def level(c, bright_max, min_bright):
+    return max(min_bright, int(bright_max * (0.2 + 0.8 * luma(c) / 255.0)))
+
+
+# ---------- конфиг ----------
+def load_config():
+    default = {"ip": "192.168.1.10", "fps": 15, "mode": "top", "top": 0.25,
+               "bright": 80, "saturation": 1.35, "min_bright": 8,
+               "zones": 3, "shutdown": "all", "smooth_ms": 150}
+    if os.path.exists(CONFIG):
+        try:
+            with open(CONFIG, encoding="utf-8-sig") as f:
+                default.update(json.load(f))
+        except (OSError, json.JSONDecodeError):
+            pass
+    return default
+
+
+def save_config(cfg):
+    with open(CONFIG, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+
+
+# ---------- демо ----------
+def demo(ip):
+    tcp = Tcp(ip)
+    udp = Udp(ip)
+    if not udp.token:
+        print("UDP-сессия не открылась.")
+        tcp.close()
+        udp.close()
+        return 2
+    try:
+        tcp.cmd("bg_set_power", ["on", "sudden", 0])
+        tcp.cmd("bg_set_bright", [100, "sudden", 0])
+        time.sleep(0.3)
+        for name, rgb in (("КРАСНЫЙ", 16711680), ("ЗЕЛЁНЫЙ", 65280), ("СИНИЙ", 255)):
+            for _ in range(6):
+                udp.frame((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 100)
+                time.sleep(0.12)
+            print(f"  {name} 1 сек")
+        print("  зоны: слева красный, справа синий (3 с)")
+        for _ in range(10):
+            udp.sides((255, 0, 0), (0, 0, 255))
+            udp.bright(90)
+            time.sleep(0.12)
+        print("  возвращаю тёплый")
+        return 0
+    finally:
+        # после работы с зонами TCP-команды лампа игнорирует,
+        # поэтому гасим в тёплый по тому же UDP-каналу
+        try:
+            for _ in range(20):
+                udp.frame(255, 214, 170, 35)
+                time.sleep(0.1)
+        except Exception:
+            pass
+        time.sleep(0.3)
+        try:
+            fresh = Tcp(ip)
+            fresh.cmd("bg_set_scene", ["color", WARM, 35])
+            fresh.close()
+        except Exception as e:
+            print("  восстановление по TCP не удалось:", e)
+        udp.close()
+        tcp.close()
+
+
+def test_black(ip):
+    """Чёрная левая зона: проверить, что темнота передаётся как темнота."""
+    tcp = Tcp(ip)
+    udp = Udp(ip)
+    try:
+        tcp.cmd("bg_set_power", ["on", "sudden", 0])
+        tcp.cmd("bg_set_bright", [90, "sudden", 0])
+        for name, black in (("почти чёрный (1,1,1)", (1, 1, 1)),
+                            ("чистый чёрный (0,0,0)", (0, 0, 0))):
+            print(f"\n>>> слева {name}, в центре красный, справа синий — 5 секунд")
+            for _ in range(50):
+                udp.segments([black, (255, 0, 0), (0, 0, 255)])
+                time.sleep(0.1)
+        return 0
+    finally:
+        try:
+            for _ in range(10):
+                udp.frame(255, 214, 170, 35)
+                time.sleep(0.1)
+        except Exception:
+            pass
+        tcp.cmd("bg_set_scene", ["color", WARM, 35])
+        udp.close()
+        tcp.close()
+
+
+def test_zones(ip):
+    """Три зоны: левая красная, средняя зелёная, правая синяя."""
+    tcp = Tcp(ip)
+    udp = Udp(ip)
+    try:
+        tcp.cmd("bg_set_power", ["on", "sudden", 0])
+        tcp.cmd("bg_set_bright", [90, "sudden", 0])
+        print("левая — красная, средняя — зелёная, правая — синяя. 6 секунд.")
+        for _ in range(60):
+            udp.segments([(255, 0, 0), (0, 255, 0), (0, 0, 255)])
+            time.sleep(0.1)
+        return 0
+    finally:
+        try:
+            for _ in range(10):
+                udp.frame(255, 214, 170, 35)
+                time.sleep(0.1)
+        except Exception:
+            pass
+        tcp.cmd("bg_set_scene", ["color", WARM, 35])
+        udp.close()
+        tcp.close()
+
+
+def segment_sweep(ip):
+    """Перебираем число сегментов: 2, 3, 4, 6, 8, 12 — и смотрим, что видно."""
+    tcp = Tcp(ip)
+    try:
+        tcp.cmd("bg_set_power", ["on", "sudden", 0])
+        tcp.cmd("bg_set_bright", [100, "sudden", 0])
+        time.sleep(0.5)
+        for n in (2, 3, 4, 6, 8, 12):
+            print(f"\n>>> {n} сегментов: {n} цветов по всей длине, 4 секунды")
+            for _ in range(3):
+                tcp.cmd("set_segment_rgb", _rainbow(n))
+                time.sleep(0.15)
+            time.sleep(4)
+        print("\nвсё, возвращаю тёплый")
+        return 0
+    finally:
+        time.sleep(0.3)
+        for _ in range(2):
+            tcp.cmd("bg_set_scene", ["color", WARM, 35])
+            time.sleep(0.25)
+        tcp.close()
+
+
+def _rainbow(n):
+    out = []
+    for i in range(n):
+        h = int(360 * i / n)
+        # HSV -> RGB, s=1, v=1
+        c = 1.0
+        x = 1 - abs((h / 60.0) % 2 - 1)
+        r, g, b = [(c, x, 0), (x, c, 0), (0, c, x), (0, x, c), (x, 0, c), (c, 0, x)][h // 60]
+        out.append((int(r * 255) << 16) | (int(g * 255) << 8) | int(b * 255))
+    return out
+
+
+def single_instance():
+    """Не даём запустить второй экземпляр: именованный мьютекс Windows."""
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    handle = kernel32.CreateMutexW(None, False, "Local\\AmbilightAmbient")
+    if kernel32.GetLastError() == 183:      # ERROR_ALREADY_EXISTS
+        return None
+    return handle
+
+
+def main():
+    cfg = load_config()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ip", default=cfg["ip"])
+    ap.add_argument("--fps", type=float, default=cfg["fps"])
+    ap.add_argument("--mode", choices=["top", "average", "edge"], default=cfg["mode"])
+    ap.add_argument("--top", type=float, default=cfg.get("top", 0.25))
+    ap.add_argument("--bright", type=int, default=cfg["bright"])
+    ap.add_argument("--saturation", type=float, default=cfg["saturation"])
+    ap.add_argument("--smooth-ms", type=float, default=cfg.get("smooth_ms", 150))
+    ap.add_argument("--zones", type=int, choices=[1, 2, 3, 4], default=cfg.get("zones", 1))
+    ap.add_argument("--seconds", type=float, default=0)
+    ap.add_argument("--restore", action="store_true")
+    ap.add_argument("--off", action="store_true")
+    ap.add_argument("--test-shutdown", action="store_true")
+    ap.add_argument("--segments", action="store_true")
+    ap.add_argument("--test-zones", action="store_true")
+    ap.add_argument("--test-black", action="store_true")
+    ap.add_argument("--demo", action="store_true")
+    ap.add_argument("--probe", action="store_true")
+    args = ap.parse_args()
+
+    ip = args.ip
+
+    if args.probe:
+        with mss.MSS() as sct:
+            cols, lums = grab_zones(sct, sct.monitors[1], args.mode, args.top, args.zones)
+        area = f"верхние {args.top*100:.0f} %" if args.mode == "top" else args.mode
+        print(f"площадь: {area}, зон: {len(cols)}")
+        for i, (c, l) in enumerate(zip(cols, lums), 1):
+            print(f"  зона {i}: R={c[0]:.0f} G={c[1]:.0f} B={c[2]:.0f} · яркость {l:.0f}/255")
+        print("лампа не тронута.")
+        return 0
+
+    print(f"лампа: {ip}")
+    if args.off:
+        shutdown_off(ip, both=cfg.get("shutdown", "all") == "all")
+        print("лампа выключена")
+        return 0
+
+    if args.test_black:
+        return test_black(ip)
+
+    if args.test_zones:
+        return test_zones(ip)
+
+    if args.segments:
+        print("Смотрите на заднюю подсветку и запоминайте, на каком шаге")
+        print("видно именно N разных цветов по длине планки.")
+        return segment_sweep(ip)
+
+    if args.test_shutdown:
+        # воспроизводим боевые условия: активная UDP-сессия, как у рабочего экземпляра
+        tcp = Tcp(ip)
+        udp = Udp(ip)
+        tcp.cmd("bg_set_power", ["on", "smooth", 300])
+        tcp.cmd("bg_set_bright", [80, "smooth", 200])
+        time.sleep(0.5)
+        hwnd = start_shutdown_watcher(
+            lambda: shutdown_off(ip, udp=udp, tcp=tcp, both=cfg.get("shutdown", "all") == "all"))
+        time.sleep(0.3)
+        print(f"окно-наблюдатель: {hwnd}")
+        print("имитирую выключение компьютера...")
+        ok = ctypes.windll.user32.PostMessageW(hwnd, 0x0011, 0, 0)
+        print("PostMessage:", ok)
+        time.sleep(3)
+        print("если подсветка погасла — при выключении ПК сработает так же")
+        udp.close()
+        tcp.close()
+        return 0
+
+    if args.demo:
+        return demo(ip)
+
+    tcp = Tcp(ip)
+    pid_written = False
+    try:
+        if args.restore:
+            if tcp.cmd("bg_set_scene", ["color", WARM, 35]):
+                time.sleep(0.2)
+                print("вернул тёплый белый")
+                return 0
+            print("лампа не ответила — тёплый белый не вернул")
+            return 1
+
+        mutex = single_instance()
+        if mutex is None:
+            print("уже запущено в другом экземпляре — выхожу")
+            return 0
+
+        udp = Udp(ip)
+        if udp.token:
+            print("канал: UDP-поток (как в Chroma), без квоты")
+        else:
+            print("UDP не открылся — останется TCP, кадр в 1.5 секунды")
+
+        # ip из командной строки — только на этот запуск: однажды прогнанный
+        # тест с --ip иначе навсегда перепишет адрес лампы в config.json
+        cfg.update(fps=args.fps, mode=args.mode, top=args.top,
+                   zones=args.zones, bright=args.bright, saturation=args.saturation,
+                   smooth_ms=args.smooth_ms)
+        if not args.seconds:
+            # запуск с --seconds — это проверка, а не рабочий режим:
+            # настройки из теста не должны оседать в config.json
+            save_config(cfg)
+        with open(PIDFILE, "w") as f:
+            f.write(str(os.getpid()))
+        pid_written = True
+
+        tcp.cmd("bg_set_power", ["on", "smooth", 300])
+        start_shutdown_watcher(
+            lambda: shutdown_off(ip, udp=udp, tcp=tcp, both=cfg.get("shutdown", "all") == "all"))
+
+        area = (f"верхние {args.top*100:.0f} % экрана" if args.mode == "top"
+                else "весь экран" if args.mode == "average" else "края экрана")
+        print(f"зона: {area} · зон: {args.zones} · {args.fps:g} кадров/с")
+        print("Ctrl+C — стоп.")
+
+        stop_flag = os.path.join(HERE, "stop.flag")
+        started = time.time()
+        smooth = None
+        prev_t = None
+        last_color = None
+        dark = False
+        frame_delay = 1.0 / max(1.0, args.fps)
+        next_tick = time.perf_counter()
+        tcp_last = 0.0
+        tcp_brt = 0.0
+        udp_try = time.time()
+        last_segments = None
+        last_seg_send = 0.0
+        had_token = False
+
+        with mss.MSS() as sct:
+            monitor = sct.monitors[1]
+            while True:
+                if args.seconds and time.time() - started > args.seconds:
+                    break
+                if _shutting_down or os.path.exists(stop_flag):
+                    break
+
+                got = grab_zones(sct, monitor, args.mode, args.top, args.zones)
+                cols = [[*c] for c in got[0]]
+                lums = [float(x) for x in got[1]]
+                now = time.perf_counter()
+                wall = time.time()
+                dt = (now - prev_t) if prev_t else frame_delay
+                prev_t = now
+                a = 1.0 - math.exp(-dt * 1000.0 / max(20.0, args.smooth_ms))
+                if smooth is None or len(smooth) != len(cols):
+                    smooth = [c[:] for c in cols]
+                    smooth_lum = lums[:]
+                else:
+                    smooth = [[sp + (cp - sp) * a for sp, cp in zip(s, c)]
+                              for s, c in zip(smooth, cols)]
+                    smooth_lum = [sp + (cp - sp) * a for sp, cp in zip(smooth_lum, lums)]
+                smooth = [boost(c, args.saturation) for c in smooth]
+
+                # один кадр = один захват: раньше цикл снимал экран вдвое чаще,
+                # чем отправлял цвет, и половина работы уходила в никуда
+                #
+                # UDP отвалился — пробуем поднять сессию заново, иначе
+                # остаёмся на TCP навсегда
+                # сессия молчит дольше 3 с — просим новую (токен мог умереть)
+                if udp.token and udp.fail_since and wall - udp.fail_since > 3.0:
+                    udp.token = None
+
+                # новая сессия — лампа могла забыть состояние, шлём заново
+                if udp.token and not had_token:
+                    last_segments = None
+                    last_color = None
+                had_token = bool(udp.token)
+
+                if udp.token is None:
+                    if wall - udp_try >= 4.0:
+                        udp_try = wall
+                        udp.reopen()
+                    else:
+                        udp.poll()
+                elif wall - udp.last_keepalive > 9.0:
+                    udp.keepalive()
+
+                # по TCP квота ~60 команд в минуту, поэтому резерв — кадр в 1.5 с
+                can_send = udp.token is not None or (wall - tcp_last >= 1.5)
+                if can_send:
+                    try:
+                        lvl = max(1, max(cfg["min_bright"],
+                                          int(args.bright * (0.2 + 0.8 * max(smooth_lum) / 255.0))))
+
+                        if args.zones > 1:
+                            raw = [clamp(c) for c in smooth]
+                            # тёмная сцена: серый лампа всё равно покажет белым,
+                            # поэтому ориентируемся на среднюю яркость участка
+                            if max(smooth_lum) < 25:
+                                # весь участок чёрный — гасим яркостью: питание по UDP не работает
+                                if not dark:
+                                    if udp.token:
+                                        ok = udp.bright(1) and udp.segments([[0, 0, 0] for _ in raw])
+                                    else:
+                                        ok = tcp.cmd("bg_set_bright", [1, "sudden", 0])
+                                    if ok:
+                                        last_color = None
+                                        dark = True
+                            else:
+                                if dark:
+                                    dark = False
+                                    last_color = None
+                                    last_segments = None
+                                cols = scale_ratio(raw)
+                                # шлём только когда картинка реально поменялась:
+                                # на статичном экране поток замолкает и физическая
+                                # крутилка на лампе снова работает (прошивка
+                                # игнорирует ввод, пока в неё льётся поток)
+                                changed = (last_segments is None
+                                           or wall - last_seg_send > 20.0
+                                           or any(abs(a - b) > 8
+                                                  for ca, cb in zip(cols, last_segments)
+                                                  for a, b in zip(ca, cb)))
+                                if not changed:
+                                    ok = True
+                                elif udp.token:
+                                    ok = udp.segments(cols)
+                                else:
+                                    ok = tcp.cmd("set_segment_rgb",
+                                                 [(c[0] << 16) | (c[1] << 8) | c[2] for c in cols])
+                                if changed and ok:
+                                    last_segments = [list(c) for c in cols]
+                                    last_seg_send = wall
+                                if ok and (last_color is None or abs(lvl - last_color) > 5):
+                                    if udp.token:
+                                        ok = udp.bright(lvl)
+                                    elif wall - tcp_brt >= 3.0:
+                                        # яркость отдельным таймером: иначе на TCP
+                                        # улетает две команды на один кадр и квота кончается
+                                        ok = tcp.cmd("bg_set_bright", [lvl, "sudden", 0])
+                                        if ok:
+                                            tcp_brt = wall
+                                    else:
+                                        ok = False
+                                    if ok:
+                                        last_color = lvl
+                        else:
+                            c = clamp(smooth[0])
+                            if last_color is None or max(abs(x - y) for x, y in zip(c, last_color)) > 2 or \
+                                    abs(lvl - (last_color[3] if len(last_color) > 3 else lvl)) > 6:
+                                if udp.token:
+                                    ok = udp.frame(c[0], c[1], c[2], lvl)
+                                else:
+                                    ok = tcp.cmd("bg_set_scene", ["color",
+                                                                 (c[0] << 16) | (c[1] << 8) | c[2], lvl])
+                                if ok:
+                                    last_color = c + [lvl]
+                    except OSError:
+                        # лампа/сеть моргнули — кадр пропускаем, но демон живёт
+                        pass
+                    if udp.token is None:
+                        tcp_last = wall
+
+                next_tick += frame_delay
+                delay = next_tick - time.perf_counter()
+                if delay > 0:
+                    time.sleep(delay)
+                else:
+                    next_tick = time.perf_counter()
+    except KeyboardInterrupt:
+        print("\nостановлено")
+    finally:
+        if not _shutting_down:
+            try:
+                for _ in range(5):
+                    udp.frame(255, 214, 170, 35)
+                    time.sleep(0.08)
+            except Exception:
+                pass
+            try:
+                tcp.cmd("bg_set_scene", ["color", WARM, 35])
+                time.sleep(0.2)
+            except Exception:
+                pass
+        try:
+            udp.close()
+        except Exception:
+            pass
+        tcp.close()
+        if pid_written and os.path.exists(PIDFILE):
+            os.remove(PIDFILE)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

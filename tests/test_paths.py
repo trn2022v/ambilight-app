@@ -1,0 +1,58 @@
+import paths
+
+
+def test_config_path_uses_appdata(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    assert paths.app_config_path() == tmp_path / "Ambilight" / "config.json"
+
+
+def test_load_config_returns_defaults_when_missing(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    cfg = paths.load_config()
+    assert cfg["shutdown"] == "rear"
+    assert cfg["zones"] == 3
+    assert cfg["fps"] == 30
+
+
+def test_save_then_load_roundtrip(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    paths.save_config({"ip": "192.168.1.10", "zones": 2})
+    assert paths.load_config()["zones"] == 2
+
+
+def test_import_legacy_takes_first_existing(tmp_path):
+    a = tmp_path / "a.json"
+    b = tmp_path / "b.json"
+    b.write_text('{"fps": 15, "zones": 4}', encoding="utf-8")
+    assert paths.import_legacy([a, b])["zones"] == 4
+
+
+def test_load_config_ignores_broken_json(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    cfg_path = paths.app_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text("{not json", encoding="utf-8")
+    assert paths.load_config() == paths.DEFAULT_CONFIG
+
+
+def test_save_config_creates_directory(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    paths.save_config({"zones": 1})
+    assert paths.app_config_path().is_file()
+
+
+def test_import_legacy_skips_broken_file(tmp_path):
+    a = tmp_path / "a.json"
+    b = tmp_path / "b.json"
+    a.write_text("{not json", encoding="utf-8")
+    b.write_text('{"zones": 4}', encoding="utf-8")
+    assert paths.import_legacy([a, b])["zones"] == 4
+
+
+def test_import_legacy_returns_none_when_nothing_exists(tmp_path):
+    assert paths.import_legacy([tmp_path / "a.json"]) is None
+
+
+def test_local_dir_uses_localappdata(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert paths.local_dir() == tmp_path / "Ambilight"

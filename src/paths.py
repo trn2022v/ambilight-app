@@ -1,0 +1,92 @@
+"""Пути и конфиг приложения Ambilight.
+
+Настройки: ``%APPDATA%\\Ambilight\\config.json``.
+Служебные файлы (лог, статус): ``%LOCALAPPDATA%\\Ambilight\\``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+APP_NAME = "Ambilight"
+
+DEFAULT_CONFIG = {
+    "ip": "",
+    "fps": 30,
+    "mode": "top",
+    "top": 0.15,
+    "zones": 3,
+    "bright": 100,
+    "saturation": 1.5,
+    "min_bright": 0,
+    "shutdown": "rear",
+    "smooth_ms": 200,
+    "device_model": "",
+    "autostart": False,
+    "language": "",
+    "paused": False,
+}
+
+
+def _base_dir(env_var: str, fallback: str) -> Path:
+    base = os.environ.get(env_var)
+    if base:
+        return Path(base)
+    return Path.home() / "AppData" / fallback
+
+
+def app_config_path() -> Path:
+    """Путь к файлу настроек: ``%APPDATA%\\Ambilight\\config.json``."""
+    return _base_dir("APPDATA", "Roaming") / APP_NAME / "config.json"
+
+
+def local_dir() -> Path:
+    """Папка служебных файлов: ``%LOCALAPPDATA%\\Ambilight``."""
+    return _base_dir("LOCALAPPDATA", "Local") / APP_NAME
+
+
+def load_config() -> dict:
+    """Настройки по умолчанию плюс то, что лежит в файле.
+
+    Отсутствующий, нечитаемый или битый файл — не ошибка: возвращаются
+    умолчания (и всё, что удалось прочитать корректно).
+    """
+    cfg = dict(DEFAULT_CONFIG)
+    path = app_config_path()
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return cfg
+    if isinstance(data, dict):
+        cfg.update(data)
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    """Записать настройки, создав папку при необходимости."""
+    path = app_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+
+
+def import_legacy(paths_: list[Path]) -> dict | None:
+    """Прочитать первый существующий файл из списка кандидатов.
+
+    Битый файл пропускается — пробуем следующий. Если ничего не прочиталось,
+    возвращается ``None``. Исключения наружу не выходят.
+    """
+    for path in paths_:
+        try:
+            if not Path(path).is_file():
+                continue
+            with open(path, encoding="utf-8-sig") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
