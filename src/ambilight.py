@@ -723,9 +723,10 @@ def compute_state(paused, udp_connected, last_ok_send, last_fail, last_attempt,
 
     Тишина на статичном экране — не ошибка: движок намеренно перестаёт
     слать кадры, и это `connected`/`tcp_fallback`. `lamp_silent` — только
-    когда попытки были и не проходят: серия отказов живёт дольше 3 с, или
-    успехов нет 10 с, хотя попытки продолжаются. Брошенная серия отказов
-    (попыток нет 10 с) снова считается простоем, а не мёртвой лампой.
+    когда попытки были и не проходят: серия отказов живёт дольше 3 с и
+    была попытка за последние 3 с, или успехов нет 10 с, хотя попытки
+    продолжаются. Одиночный отказ без повтора и брошенная серия отказов
+    (попыток нет 10 с) — это ещё не мёртвая лампа.
     """
     if paused:
         return "paused"
@@ -733,7 +734,8 @@ def compute_state(paused, udp_connected, last_ok_send, last_fail, last_attempt,
     if trying:
         fail_age = (now - last_fail) if last_fail > 0 else 0.0
         stale_ok = last_ok_send > 0 and now - last_ok_send > silent_after
-        if fail_age > fail_after or (stale_ok and last_attempt > last_ok_send):
+        recent_try = now - last_attempt <= fail_after
+        if (recent_try and fail_age > fail_after) or (stale_ok and last_attempt > last_ok_send):
             return "lamp_silent"
     return "connected" if udp_connected else "tcp_fallback"
 
@@ -988,6 +990,21 @@ def main():
 
     tcp = Tcp(ip)
     pid_written = False
+    # состояние для финального статуса живёт ВНЕ try: Ctrl+C в первые секунды
+    # запуска (TCP/UDP-handshake, save_config) не должен упираться в NameError
+    udp = None
+    last_ok_send = 0.0
+    error_text = ""
+
+    def finish_status():
+        """Чистый выход — stopped; пауза важнее и в последней записи."""
+        if not args.status:
+            return
+        state = "paused" if pause_requested(args.pause_file) else "stopped"
+        write_status(args.status, status_payload(
+            state, ip, bool(udp is not None and udp.token),
+            last_ok_send, error_text))
+
     try:
         if args.restore:
             if tcp.cmd("bg_set_scene", ["color", WARM, 35]):
@@ -1051,10 +1068,8 @@ def main():
         last_segments = None
         last_seg_send = 0.0
         had_token = False
-        last_ok_send = 0.0
         last_fail = 0.0
         last_attempt = 0.0
-        error_text = ""
         paused = False
         status_state = None
         status_at = 0.0
@@ -1089,15 +1104,6 @@ def main():
                     state, ip, udp.token is not None, last_ok_send, error_text))
                 status_state = state
                 status_at = now_wall
-
-        def finish_status():
-            """Чистый выход — stopped; пауза важнее и в последней записи."""
-            if not args.status:
-                return
-            state = "paused" if pause_requested(args.pause_file) else "stopped"
-            write_status(args.status, status_payload(
-                state, ip, bool(udp is not None and udp.token),
-                last_ok_send, error_text))
 
         emit_status(force=True)
 

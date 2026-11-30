@@ -6,13 +6,36 @@
 """
 import json
 import os
+import socket
 import subprocess
 import sys
+import threading
 import time
+
+import pytest
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENGINE = [sys.executable, os.path.join(HERE, "src", "ambilight.py")]
 PIDFILE = os.path.join(HERE, "src", "ambilight.pid")
+
+
+@pytest.fixture()
+def engine_module():
+    """Движок в этом же процессе: так подменяются порты, класс Tcp и мьютекс."""
+    saved_hook = sys.excepthook
+    import ambilight
+    sys.excepthook = saved_hook          # импорт ставит свой _log_crash
+    try:
+        yield ambilight
+    finally:
+        sys.excepthook = saved_hook
+
+
+def pin_globals(monkeypatch, engine):
+    """Вернуть глобалы движка после main(): он пишет в них напрямую."""
+    for name in ("CONFIG", "LOG", "ERROR_LOG", "PIDFILE"):
+        monkeypatch.setattr(engine, name, getattr(engine, name))
+    monkeypatch.setattr(engine, "_shutting_down", False)
 
 
 def write_cfg(tmp_path, **extra):
@@ -44,7 +67,7 @@ def test_status_file_written_with_contract_keys(tmp_path):
                                     "--status", str(status)], timeout=60)
     assert proc.returncode == 0
     data = json.loads(status.read_text(encoding="utf-8"))
-    assert set(data) >= {"ts", "state", "ip", "udp", "last_frame_ts", "error"}
+    assert set(data) == {"ts", "state", "ip", "udp", "last_frame_ts", "error"}
     assert data["ip"] == "127.0.0.1"
     assert data["state"] == "stopped"          # чистый выход по --seconds
 
@@ -145,6 +168,7 @@ def test_compute_state_contract():
         "print(a.compute_state(False, True, now - 5, now - 4, now - 1, now))\n"
         "print(a.compute_state(False, True, now - 11, 0, now - 1, now))\n"
         "print(a.compute_state(False, True, now - 30, now - 20, now - 20, now))\n"
+        "print(a.compute_state(False, True, now - 5, now - 5, now - 5, now))\n"
     )
     proc = subprocess.run([sys.executable, "-c", code], cwd=HERE,
                           capture_output=True, text=True, timeout=60)
@@ -156,9 +180,10 @@ def test_compute_state_contract():
         "connected",       # долгий простой после успеха — всё ещё норма
         "connected",       # свежий отказ (< 3 с) — ещё не «молчит»
         "tcp_fallback",    # то же на TCP
-        "lamp_silent",     # серия отказов живёт > 3 с
+        "lamp_silent",     # серия отказов живёт > 3 с, попытка недавняя
         "lamp_silent",     # успеха нет > 10 с, попытки продолжаются
         "connected",       # отказ брошен, попыток нет 10 с — снова простой
+        "connected",       # одиночный отказ без повтора — не «молчит» (R10)
     ]
 
 
@@ -273,3 +298,168 @@ def test_status_uses_paused_over_everything(tmp_path):
     assert data["state"] == "paused"
     assert data["udp"] is False
     assert data["error"] == ""
+
+
+def test_pause_really_stops_colour_sends_one_warm_and_resumes(
+        engine_module, monkeypatch, tmp_path):
+    """Пауза: ни цвета, ни яркости; тёплый ровно один; после снятия — кадр.
+
+    Движок запускается в этом процессе, чтобы подменить порты на локальные
+    UDP/TCP-заглушки: иначе на мёртвом 127.0.0.1 отправок не видно вообще.
+    """
+    engine = engine_module
+    pin_globals(monkeypatch, engine)
+
+    received = []
+    stop = threading.Event()
+
+    udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_sock.bind(("127.0.0.1", 0))
+    udp_sock.settimeout(0.1)
+    udp_port = udp_sock.getsockname()[1]
+
+    def udp_loop():
+        while not stop.is_set():
+            try:
+                data, addr = udp_sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                obj = json.loads(data.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            received.append((time.time(), obj))
+            if obj.get("method") == "udp_sess_new":
+                reply = json.dumps({"id": obj.get("id"), "method": "udp_sess_new",
+                                    "params": {"token": "test-token"}}) + "\r\n"
+                udp_sock.sendto(reply.encode(), addr)
+
+    threading.Thread(target=udp_loop, daemon=True).start()
+
+    tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    tcp_sock.bind(("127.0.0.1", 0))
+    tcp_sock.listen(4)
+    tcp_sock.settimeout(0.1)
+    tcp_port = tcp_sock.getsockname()[1]
+    conns = []
+
+    def tcp_loop():
+        while not stop.is_set():
+            try:
+                conn, _ = tcp_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            conns.append(conn)
+
+    threading.Thread(target=tcp_loop, daemon=True).start()
+
+    monkeypatch.setattr(engine, "UDP_PORT", udp_port)
+    monkeypatch.setattr(engine, "TCP_PORT", tcp_port)
+
+    cfg = write_cfg(tmp_path, fps=20, zones=1)
+    pause = tmp_path / "pause.flag"
+    pause.write_text("1", encoding="utf-8")
+    status = tmp_path / "status.json"
+    monkeypatch.setattr(sys, "argv", [
+        "ambilight.py", "--engine", "--config", str(cfg), "--ip", "127.0.0.1",
+        "--fps", "20", "--zones", "1", "--seconds", "10",
+        "--status", str(status), "--pause-file", str(pause)])
+
+    result = {}
+
+    def run():
+        try:
+            result["code"] = engine.main()
+        except BaseException as exc:          # noqa: BLE001 — тест должен это увидеть
+            result["error"] = repr(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+
+    colour = {"bg_set_scene", "set_segment_rgb", "bg_set_bright"}
+    warm_params = ["color", engine.WARM, 35]
+    try:
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if any(d.get("method") == "bg_set_scene" and d.get("params") == warm_params
+                   for _, d in list(received)):
+                break
+            assert thread.is_alive(), result
+            time.sleep(0.02)
+        else:
+            raise AssertionError("тёплый кадр на входе в паузу не пришёл: %r" % received)
+
+        warm_before = [d for _, d in list(received)
+                       if d.get("method") == "bg_set_scene" and d.get("params") == warm_params]
+        assert len(warm_before) == 1, warm_before
+
+        paused_at = time.time()
+        time.sleep(1.2)
+        during = [d for ts, d in list(received)
+                  if ts > paused_at and d.get("method") in colour]
+        assert during == [], during
+
+        pause.unlink()
+        resumed_at = time.time()
+        frame = None
+        while time.time() < resumed_at + 2.0:
+            frames = [(ts, d) for ts, d in list(received)
+                      if ts > resumed_at and d.get("method") in colour]
+            if frames:
+                frame = frames[0]
+                break
+            time.sleep(0.01)
+        assert frame is not None, "после снятия паузы цвет не пошёл"
+        assert frame[0] - resumed_at < 0.5, frame[0] - resumed_at
+    finally:
+        engine._shutting_down = True
+        thread.join(15)
+        stop.set()
+        udp_sock.close()
+        tcp_sock.close()
+        for conn in conns:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    assert "error" not in result, result
+    assert result.get("code") == 0
+
+
+def test_ctrl_c_during_startup_still_writes_status(
+        engine_module, monkeypatch, tmp_path):
+    """Ctrl+C в первые секунды запуска: финальный статус всё равно пишется."""
+    engine = engine_module
+    pin_globals(monkeypatch, engine)
+    cfg = write_cfg(tmp_path)
+    status = tmp_path / "status.json"
+
+    class DummyTcp:
+        def __init__(self, ip):
+            self.ip = ip
+
+        def cmd(self, method, params):
+            return True
+
+        def close(self):
+            pass
+
+    def interrupt():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(engine, "Tcp", DummyTcp)
+    monkeypatch.setattr(engine, "single_instance", interrupt)
+    monkeypatch.setattr(sys, "argv", [
+        "ambilight.py", "--engine", "--config", str(cfg), "--ip", "127.0.0.1",
+        "--status", str(status)])
+
+    assert engine.main() == 0
+    data = json.loads(status.read_text(encoding="utf-8"))
+    assert data["state"] == "stopped"
+    assert data["ip"] == "127.0.0.1"
