@@ -85,6 +85,21 @@ def _load_settings(path: Path) -> Settings:
     return Settings.from_dict(data)
 
 
+def _lamp_line(ip: str, model: str) -> str:
+    """Строка «Лампа: …» без висячего разделителя при неизвестной модели.
+
+    Мигрированный конфиг не содержит ``device_model``; писать ``Лампа: IP ·
+    —`` нельзя. Без IP — отдельный понятный текст, а не «· —».
+    """
+    ip = (ip or "").strip()
+    model = (model or "").strip()
+    if not ip:
+        return i18n.tr("lamp_unknown")
+    if model:
+        return i18n.tr("lamp_line", ip=ip, model=model)
+    return i18n.tr("lamp_line_no_model", ip=ip)
+
+
 def probe_any(ip: str, timeout: float = 0.35) -> discover.Lamp | None:
     """Спросить у ``ip`` power/model без фильтра модели.
 
@@ -429,8 +444,7 @@ class AmbilightApp:
         try:
             self.settings = settings
             ip = settings.ip.strip()
-            self.lamp_var.set(i18n.tr("lamp_line", ip=ip or "—",
-                                      model=settings.device_model or "—"))
+            self.lamp_var.set(_lamp_line(ip, settings.device_model))
             self.manual_var.set(ip)
             self.zones_var.set(settings.zones)
             self.bright_var.set(settings.bright)
@@ -850,8 +864,7 @@ class AmbilightApp:
         self._bad_since = None
         self._rediscovery_offered = False
         self.find_button.configure(default="normal")
-        self.lamp_var.set(i18n.tr("lamp_line", ip=lamp.ip,
-                                  model=lamp.model or "—"))
+        self.lamp_var.set(_lamp_line(lamp.ip, lamp.model))
         self.manual_var.set(lamp.ip)
         self.hint_var.set("")
         self.manual_frame.grid_remove()

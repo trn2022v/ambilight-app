@@ -663,3 +663,42 @@ def test_window_icon_is_the_bundled_lamp():
     path = app_module.AmbilightApp._icon_path()
     assert path is not None and path.is_file()
     assert path.name == "icon.ico"
+
+
+def test_lamp_line_hides_an_unknown_model(tmp_path, monkeypatch):
+    """Мигрированный конфиг без device_model: без «· —» в строке лампы."""
+    instance = make_app(tmp_path, {"ip": "192.168.1.10", "device_model": ""})
+    try:
+        text = instance.lamp_var.get()
+        assert "192.168.1.10" in text
+        assert "·" not in text and "—" not in text
+
+        # Тот же путь после ручного ввода IP, когда модель не ответила.
+        monkeypatch.setattr(instance, "_start_engine", lambda: None)
+        instance._use_lamp(discover.Lamp("192.168.1.11", "", ""))
+        text = instance.lamp_var.get()
+        assert "192.168.1.11" in text
+        assert "·" not in text and "—" not in text
+    finally:
+        instance.destroy()
+
+
+def test_lamp_line_with_a_known_model_is_unchanged(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10",
+                                   "device_model": "lamp15"})
+    try:
+        assert instance.lamp_var.get() == i18n.tr(
+            "lamp_line", ip="192.168.1.10", model="lamp15")
+    finally:
+        instance.destroy()
+
+
+def test_lamp_line_without_ip_is_sensible(tmp_path):
+    """До поиска лампы нет ни IP, ни модели — ни «·», ни висячего «—»."""
+    instance = make_app(tmp_path, {})
+    try:
+        text = instance.lamp_var.get()
+        assert text == i18n.tr("lamp_unknown")
+        assert "·" not in text and "—" not in text
+    finally:
+        instance.destroy()

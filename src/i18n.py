@@ -18,6 +18,8 @@ STRINGS: dict[str, dict[str, str]] = {
     "ru": {
         "app_title": "Ambilight",
         "lamp_line": "Лампа: {ip} · {model}",
+        "lamp_line_no_model": "Лампа: {ip}",
+        "lamp_unknown": "Лампа: не выбрана",
         "status_connected": "Подключено по UDP",
         "status_tcp": "TCP-резерв, 1 кадр в 1.5 с",
         "status_silent": "Лампа не отвечает",
@@ -64,6 +66,8 @@ STRINGS: dict[str, dict[str, str]] = {
     "en": {
         "app_title": "Ambilight",
         "lamp_line": "Lamp: {ip} · {model}",
+        "lamp_line_no_model": "Lamp: {ip}",
+        "lamp_unknown": "Lamp: not selected",
         "status_connected": "Connected over UDP",
         "status_tcp": "TCP fallback, 1 frame per 1.5 s",
         "status_silent": "Lamp not responding",

@@ -5,6 +5,7 @@ import i18n
 # Ровно тот набор ключей, который ждёт окно настроек (Task 8).
 KEYS = {
     "app_title", "lamp_line",
+    "lamp_line_no_model", "lamp_unknown",
     "status_connected", "status_tcp", "status_silent", "status_paused",
     "status_stopped", "status_crashed", "status_starting",
     "status_already_running",
