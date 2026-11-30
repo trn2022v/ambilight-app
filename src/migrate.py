@@ -97,12 +97,52 @@ def _powershell(command: str, *, env: dict | None = None,
 
 # --- старый движок -------------------------------------------------------
 
-def _is_old_engine(command_line: object) -> bool:
-    """Процесс запущен как ``... ambilight.py`` и это не новый движок."""
+# Кем мог быть запущен старый скрипт. Редактор (``code ambilight.py``),
+# отладчик и обёртка ``pwsh -File`` в этот список не входят: их нельзя
+# завершать принудительно — в них может быть несохранённая работа.
+_ENGINE_IMAGES = {"python", "pythonw", "ambilight"}
+
+
+def _image_name(command_line: str, executable: object = None) -> str:
+    """Имя образа процесса без ``.exe`` или ``""``, если не опознан."""
+    candidates: list[str] = []
+    if isinstance(executable, str) and executable.strip():
+        candidates.append(executable)
+    text = command_line.strip()
+    if text:
+        if text.startswith('"'):
+            end = text.find('"', 1)
+            candidates.append(text[1:end] if end != -1 else text[1:])
+        else:
+            candidates.append(text.split()[0])
+    for candidate in candidates:
+        name = Path(candidate.replace("/", "\\")).name.lower()
+        if name.endswith(".exe"):
+            name = name[:-4]
+        if name in _ENGINE_IMAGES:
+            return name
+    return ""
+
+
+def _is_old_engine(command_line: object, executable: object = None) -> bool:
+    """Достаточно ли доказательств, что это старый движок.
+
+    Нужны оба признака: образ процесса — Python или ``ambilight.exe``, и
+    аргумент-скрипт — существующий файл с именем ровно ``ambilight.py``.
+    Всё остальное (редактор, отладчик, чужая обёртка) не трогаем: лучше
+    оставить старый движок живым, чем убить чужой процесс.
+    """
     if not isinstance(command_line, str):
         return False
     text = command_line.replace("/", "\\").lower()
-    return "ambilight.py" in text and "--engine" not in text
+    if "--engine" in text:
+        return False
+    if not _image_name(command_line, executable):
+        return False
+    script = _script_name(command_line)
+    if script is None or Path(script).name.lower() != "ambilight.py":
+        return False
+    return bool(_script_dirs(command_line, executable))
 
 
 def _script_name(command_line: str) -> str | None:
@@ -120,7 +160,10 @@ def _script_dirs(command_line: str, executable: object = None) -> list[Path]:
     script = _script_name(command_line)
     path = Path(script) if script else None
     if path is not None and path.is_absolute():
-        return [path.parent]
+        try:
+            return [path.parent] if path.is_file() else []
+        except OSError:
+            return []
 
     bases: list[Path] = []
     if isinstance(executable, str) and executable:
@@ -242,7 +285,7 @@ def stop_old_engine(*, wait: float = STOP_WAIT, _list=None, _alive=None,
 
     processes = list(list_processes())
     targets = [(pid, cmd, exe) for pid, cmd, exe in processes
-               if _is_old_engine(cmd)]
+               if _is_old_engine(cmd, exe)]
     if not targets:
         _remove_stale_stop_flags()
         return False
@@ -402,6 +445,8 @@ def run(exe_dir: Path, startup_dir: Path, kill_old=stop_old_engine, *,
     ``kill_old`` инкапсулирует поиск старого процесса, ``stop.flag`` и
     ожидание. ``enable_autostart`` — подмена записи автозапуска в тестах;
     по умолчанию :func:`autostart.enable` для текущего ``sys.executable``.
+    Автозапуск включается только если что-то действительно перенесено:
+    новому пользователю без старой установки окно не навязывает его.
     Исключения наружу не выходят.
     """
     result = {"stopped_old": False, "removed_lnk": False, "imported": False}
@@ -429,15 +474,17 @@ def run(exe_dir: Path, startup_dir: Path, kill_old=stop_old_engine, *,
     except Exception:
         ok = False
 
-    if ok:
+    if ok and (result["imported"] or result["stopped_old"]
+               or result["removed_lnk"]):
+        # Автозапуск включаем только когда действительно переехали со старой
+        # установки. Новому пользователю без старой версии окно оставляет
+        # галочку выключенной — и реестр не должен говорить обратное.
         enable = enable_autostart if enable_autostart is not None else autostart.enable
         try:
             enable(sys.executable)
-            if (result["imported"] or result["stopped_old"]
-                    or result["removed_lnk"]):
-                config = paths.load_config()
-                config["autostart"] = True
-                paths.save_config(config)
+            config = paths.load_config()
+            config["autostart"] = True
+            paths.save_config(config)
         except Exception:
             ok = False
 

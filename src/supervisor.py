@@ -36,6 +36,13 @@ class Supervisor:
         self._stopped = False
         self._shutdown = False
         self._last: dict | None = None
+        # Был ли у этого процесса хоть один свежий status.json: отличает
+        # «ещё запускается» от «завис уже после первого отчёта».
+        self._seen_status = False
+        # Процесс уже видел, что мьютекс занят: это не крах, и кнопка
+        # «Перезапустить» здесь только зациклила бы запуск. Держим состояние
+        # до явного start/stop/restart.
+        self._already_running = False
         # статус читает таймер окна, а start/stop — поток интерфейса
         self._lock = threading.RLock()
 
@@ -73,6 +80,8 @@ class Supervisor:
                 return
             self._proc = None
             self._stopped = False
+            self._seen_status = False
+            self._already_running = False
             for path in (self.status_path, self.pause_path):
                 try:
                     path.unlink()
@@ -161,11 +170,19 @@ class Supervisor:
         """Статус движка для окна; никогда не ждёт блокировку.
 
         Свежий (не старше :data:`STATUS_MAX_AGE`) ``status.json`` отдаётся
-        как есть. Живой процесс без свежего файла — ``starting`` (первый
-        статус движок пишет только через несколько секунд после старта).
-        Мёртвый процесс — ``crashed``, если его не гасили намеренно;
-        после :meth:`stop` — ``stopped``. Прочие ключи из файла (``ts``,
-        ``ip``, ``udp``, ``last_frame_ts``, ``error``) сохраняются.
+        как есть. Живой процесс, у которого ещё не было ни одного свежего
+        файла, — ``starting`` (первый статус движок пишет только через
+        несколько секунд после старта). Если свежий статус уже был, а потом
+        файл протух, процесс завис: ``crashed``, чтобы окно предложило
+        «Перезапустить» вместо вечного «Запускается…». Мёртвый процесс —
+        ``crashed``, если его не гасили намеренно; после :meth:`stop` —
+        ``stopped``. Прочие ключи из файла (``ts``, ``ip``, ``udp``,
+        ``last_frame_ts``, ``error``) сохраняются.
+
+        Дочерний процесс, наткнувшийся на чужой мьютекс, пишет
+        ``already_running``: окно показывает его без кнопки перезапуска и
+        держит это состояние до явного start/stop, чтобы «Перезапустить»
+        не зацикливал запуск, пока жив чужой движок.
 
         Пока ``restart`` держит блокировку (до ~6 с), таймер окна не должен
         замирать: занятая блокировка отдаёт последний известный статус, а
@@ -176,13 +193,19 @@ class Supervisor:
             return dict(cached) if cached is not None else {"state": "starting"}
         try:
             payload = self._read_status()
+            if (payload is not None and self._fresh(payload)
+                    and payload.get("state") == "already_running"):
+                self._already_running = True
             if self._stopped:
                 state = "stopped"
+            elif self._already_running:
+                state = "already_running"
             elif self.is_running():
                 if payload is not None and self._fresh(payload):
+                    self._seen_status = True
                     self._last = dict(payload)
                     return dict(payload)
-                state = "starting"
+                state = "crashed" if self._seen_status else "starting"
             else:
                 state = "crashed"
             result = {"state": state}

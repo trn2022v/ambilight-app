@@ -3,6 +3,8 @@
 import socketserver
 import threading
 
+import pytest
+
 import discover
 
 
@@ -72,3 +74,53 @@ def test_find_lamps_survives_probe_returning_non_lamp(monkeypatch):
     """Подменённый probe вернул не Lamp — скан не падает и ничего не находит."""
     monkeypatch.setattr(discover, "probe", lambda ip, timeout=0.35: "not a lamp")
     assert discover.find_lamps("10.0.2", workers=8) == []
+
+
+class _SlowSocket:
+    """Отдаёт данные, сдвигая подменённое время; перевода строки не будет."""
+
+    def __init__(self, clock):
+        self.clock = clock
+        self.calls = 0
+
+    def settimeout(self, _timeout):
+        pass
+
+    def connect(self, _address):
+        pass
+
+    def sendall(self, _data):
+        pass
+
+    def recv(self, _size):
+        self.calls += 1
+        self.clock["now"] += 0.1
+        return b"x"
+
+    def close(self):
+        pass
+
+
+def test_probe_read_loop_is_bounded_by_a_total_deadline(monkeypatch):
+    """Медленная служба не растягивает timeout на каждый recv."""
+    clock = {"now": 0.0}
+    fake = _SlowSocket(clock)
+    monkeypatch.setattr(discover.socket, "socket", lambda *a, **k: fake)
+    monkeypatch.setattr(discover.time, "monotonic", lambda: clock["now"])
+
+    assert discover.probe("127.0.0.1", timeout=0.35) is None
+    # Без общего дедлайна цикл читал бы до 4096 байт.
+    assert fake.calls <= 5
+
+
+def test_find_lamps_swallows_network_errors_only():
+    def unreachable(_ip, timeout=0.35):
+        raise OSError("unreachable")
+
+    assert discover.find_lamps("10.9.0", workers=4, probe=unreachable) == []
+
+    def bug(_ip, timeout=0.35):
+        raise ValueError("not a network error")
+
+    with pytest.raises(ValueError):
+        discover.find_lamps("10.9.0", workers=4, probe=bug)

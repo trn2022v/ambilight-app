@@ -7,6 +7,7 @@ import threading
 import time
 import tkinter as tk
 import types
+from pathlib import Path
 
 import pytest
 
@@ -34,6 +35,16 @@ def _one_tcl_interpreter(monkeypatch):
         except tk.TclError:
             pass
 
+
+
+@pytest.fixture(autouse=True)
+def _fake_autostart_registry(monkeypatch):
+    """Окно не должно читать и писать настоящий HKCU\\...\\Run в тестах."""
+    monkeypatch.setattr(app_module.autostart, "is_registered", lambda: False)
+    monkeypatch.setattr(app_module.autostart, "is_enabled",
+                        lambda *_args: False)
+    monkeypatch.setattr(app_module.autostart, "enable", lambda *_args: None)
+    monkeypatch.setattr(app_module.autostart, "disable", lambda: None)
 
 
 def make_app(tmp_path, cfg=None, **kwargs):
@@ -112,10 +123,12 @@ def test_zone_change_updates_note_and_saves_clamped_config(tmp_path):
     instance = make_app(tmp_path, {"ip": "192.168.1.10", "zones": 3})
     try:
         instance.zones_var.set(1)
+        instance._flush_save()
         assert instance.zone_note_var.get() == i18n.tr("zones_1")
         assert read_config(tmp_path)["zones"] == 1
 
         instance.zones_var.set(120)       # за пределами спинбокса
+        instance._flush_save()
         assert read_config(tmp_path)["zones"] == 4
     finally:
         instance.destroy()
@@ -150,7 +163,7 @@ def test_search_status_is_not_overwritten_by_the_engine_poll(tmp_path):
 def test_autostart_error_restores_checkbox_and_shows_message(tmp_path, monkeypatch):
     instance = make_app(tmp_path, {"ip": "192.168.1.10", "autostart": False})
     try:
-        def boom(path):
+        def boom(*_args):
             raise OSError("no registry access")
 
         monkeypatch.setattr(app_module.autostart, "enable", boom)
@@ -183,6 +196,7 @@ def test_changed_fps_is_clamped_before_saving(tmp_path):
     instance = make_app(tmp_path, {"ip": "192.168.1.10", "fps": 30})
     try:
         instance.fps_var.set(999)
+        instance._flush_save()
         assert read_config(tmp_path)["fps"] == 60
     finally:
         instance.destroy()
@@ -511,3 +525,119 @@ def test_manual_ip_lamp_model_has_no_warning_and_failed_probe_still_saves(
         assert instance.hint_var.get() == ""
     finally:
         instance.destroy()
+
+
+def test_autostart_checkbox_reflects_registry_on_launch(tmp_path, monkeypatch):
+    """Галочка показывает правду реестра, и конфиг с ней согласуется."""
+    monkeypatch.setattr(app_module.autostart, "is_registered", lambda: True)
+    monkeypatch.setattr(app_module.autostart, "is_enabled", lambda *_args: True)
+
+    instance = make_app(tmp_path, {"ip": "192.168.1.10", "autostart": False})
+    try:
+        assert instance.autostart_var.get() is True
+        assert read_config(tmp_path)["autostart"] is True
+    finally:
+        instance.destroy()
+
+
+def test_autostart_is_repointed_to_the_new_path(tmp_path, monkeypatch):
+    """Exe перенесли: старое значение в Run переписывается на текущий путь."""
+    calls = []
+    monkeypatch.setattr(app_module.autostart, "is_registered", lambda: True)
+    monkeypatch.setattr(app_module.autostart, "is_enabled", lambda *_args: False)
+    monkeypatch.setattr(app_module.autostart, "enable",
+                        lambda *args: calls.append(args))
+
+    instance = make_app(tmp_path, {"ip": "192.168.1.10", "autostart": True})
+    try:
+        assert calls == [instance._autostart_target()]
+        assert instance.autostart_var.get() is True
+        assert read_config(tmp_path)["autostart"] is True
+    finally:
+        instance.destroy()
+
+
+def test_source_mode_target_is_pythonw_with_the_script(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    try:
+        exe, args = instance._autostart_target()
+        assert exe.suffix.lower() == ".exe"        # не голый .py в Run
+        assert args == (str(Path(app_module.__file__).resolve()),)
+    finally:
+        instance.destroy()
+
+
+def test_error_survives_polls_until_user_interaction(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    instance.supervisor = FakeSupervisor()
+    try:
+        instance._set_error("не удалось записать автозапуск")
+        instance._poll_status()
+        assert "не удалось записать автозапуск" in instance.status_var.get()
+
+        instance.zones_var.set(1)          # действие человека снимает ошибку
+        instance._poll_status()
+        assert "не удалось записать автозапуск" not in instance.status_var.get()
+    finally:
+        instance.destroy()
+
+
+def test_already_running_has_a_clear_message_and_no_restart(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    try:
+        instance.set_status({"state": "already_running"})
+        assert i18n.tr("status_already_running") in instance.status_var.get()
+        assert instance.restart_button.winfo_manager() == ""
+    finally:
+        instance.destroy()
+
+
+def test_apply_live_cancels_a_pending_restart_job(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_module, "RESTART_DELAY_MS", 60_000)
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    instance.supervisor = FakeSupervisor()
+    try:
+        instance._schedule_restart()
+        job = instance._restart_job
+        assert job is not None
+
+        instance._apply_live()             # больше не оставляет Job в Tk
+        assert instance._restart_job is None
+        assert job not in instance._jobs
+    finally:
+        instance.destroy()
+
+
+def test_fit_size_grows_the_window_for_wide_content(tmp_path, monkeypatch):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    try:
+        instance.show()
+        instance.root.update_idletasks()
+        monkeypatch.setattr(instance.root, "winfo_reqwidth", lambda: 520)
+        monkeypatch.setattr(instance.root, "winfo_reqheight", lambda: 640)
+        requested = []
+        monkeypatch.setattr(instance.root, "geometry",
+                            lambda value=None: requested.append(value))
+
+        instance._fit_size()
+
+        assert requested and requested[-1] == "520x640"
+    finally:
+        instance.destroy()
+
+
+def test_zone_labels_wrap_instead_of_overflowing(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    try:
+        for value in (1, 3):
+            label = instance._zone_labels[value]
+            assert int(label.cget("wraplength")) == app_module.ZONE_WRAP
+        assert app_module.ZONE_WRAP < app_module.WINDOW_WIDTH
+    finally:
+        instance.destroy()
+
+
+def test_window_icon_is_the_bundled_lamp():
+    path = app_module.AmbilightApp._icon_path()
+    assert path is not None and path.is_file()
+    assert path.name == "icon.ico"

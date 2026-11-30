@@ -173,24 +173,29 @@ def test_marker_is_written_only_after_successful_pass(tmp_path, env):
 
 
 def test_autostart_failure_does_not_raise_and_skips_marker(tmp_path, env):
+    exe_dir = tmp_path / "app"
+    _write(exe_dir / "config.json", {"zones": 2})
     startup = tmp_path / "Startup"; startup.mkdir()
 
     def broken(_path):
         raise OSError("registry is locked")
 
-    res = migrate.run(tmp_path / "app", startup, kill_old=lambda: False,
+    res = migrate.run(exe_dir, startup, kill_old=lambda: False,
                       enable_autostart=broken)
     assert res == {"stopped_old": False, "removed_lnk": False,
-                   "imported": False}
+                   "imported": True}
     assert not _marker().exists()
 
 
-def test_autostart_is_enabled_with_current_executable(tmp_path, env):
+def test_no_migration_does_not_touch_autostart(tmp_path, env):
+    """Новому пользователю без старой установки автозапуск не навязываем."""
     startup = tmp_path / "Startup"; startup.mkdir()
 
-    migrate.run(tmp_path / "app", startup, kill_old=lambda: False)
+    res = migrate.run(tmp_path / "app", startup, kill_old=lambda: False)
 
-    assert env.enabled == [sys.executable]
+    assert res == {"stopped_old": False, "removed_lnk": False,
+                   "imported": False}
+    assert env.enabled == []
 
 
 def test_autostart_true_is_written_to_imported_config(tmp_path, env):
@@ -200,6 +205,7 @@ def test_autostart_true_is_written_to_imported_config(tmp_path, env):
 
     migrate.run(exe_dir, startup, kill_old=lambda: False)
 
+    assert env.enabled == [sys.executable]
     assert paths.load_config()["autostart"] is True
 
 
@@ -211,6 +217,7 @@ def test_noop_pass_does_not_force_autostart_on(tmp_path, env):
 
     assert res == {"stopped_old": False, "removed_lnk": False,
                    "imported": False}
+    assert env.enabled == []
     assert paths.load_config()["autostart"] is False
 
 
@@ -331,13 +338,62 @@ def test_missing_shortcut_is_ignored(tmp_path):
     assert migrate.remove_old_shortcut(startup) is False
 
 
-def test_is_old_engine_matches_script_but_not_engine():
-    assert migrate._is_old_engine('python "C:\\old\\ambilight.py"')
-    assert migrate._is_old_engine('".venv\\Scripts\\ambilight.exe" -u ambilight.py')
+def _old_script(tmp_path) -> Path:
+    script = tmp_path / "old" / "ambilight.py"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text("", encoding="utf-8")
+    return script
+
+
+def test_is_old_engine_matches_script_but_not_engine(tmp_path):
+    script = _old_script(tmp_path)
+    assert migrate._is_old_engine(f'python "{script}"')
+    assert migrate._is_old_engine(
+        f'".venv\\Scripts\\ambilight.exe" -u "{script}"')
+    assert not migrate._is_old_engine(f'python "{script}" --engine')
     assert not migrate._is_old_engine(
-        'python "C:\\old\\ambilight.py" --engine')
-    assert not migrate._is_old_engine('python "C:\\new\\app.py" --engine')
+        f'python "{tmp_path / "old" / "app.py"}" --engine')
     assert not migrate._is_old_engine("notepad.exe")
+
+
+def test_editor_command_line_is_not_an_old_engine(tmp_path):
+    """``code ...\\ambilight.py`` лишь упоминает файл: его убивать нельзя."""
+    script = _old_script(tmp_path)
+    assert not migrate._is_old_engine(f'code "{script}"')
+    assert not migrate._is_old_engine(
+        f'code "{script}"',
+        r"C:\Program Files\Microsoft VS Code\Code.exe")
+
+
+def test_pythonw_running_the_script_is_an_old_engine(tmp_path):
+    script = _old_script(tmp_path)
+    assert migrate._is_old_engine(
+        f'"C:\\Python311\\pythonw.exe" "{script}"',
+        r"C:\Python311\pythonw.exe")
+
+
+def test_script_must_exist_for_targeting(tmp_path):
+    """Удалённый скрипт — не доказательство: лучше не трогать процесс."""
+    missing = tmp_path / "old" / "ambilight.py"
+    assert not migrate._is_old_engine(f'python "{missing}"')
+
+
+def test_stop_old_engine_leaves_editor_alone(tmp_path):
+    script = _old_script(tmp_path)
+    terminated = []
+
+    res = migrate.stop_old_engine(
+        wait=0,
+        _list=lambda: [(
+            77, f'code "{script}"',
+            r"C:\Program Files\Microsoft VS Code\Code.exe")],
+        _alive=lambda _pid: True,
+        _terminate=terminated.append,
+        _sleep=lambda _seconds: None,
+    )
+
+    assert res is False
+    assert terminated == []
 
 
 def test_stop_old_engine_writes_flag_and_terminates_leftovers(tmp_path):
@@ -500,6 +556,8 @@ def test_no_targets_removes_stale_stop_flags(tmp_path, env, monkeypatch):
 def test_main_runs_migration_before_starting_app(monkeypatch):
     order = []
 
+    monkeypatch.setattr(app_module, "_enable_dpi_awareness",
+                        lambda: order.append("dpi"))
     monkeypatch.setattr(app_module.single, "acquire", lambda _name: object())
     monkeypatch.setattr(app_module.single, "release", lambda _handle: None)
     monkeypatch.setattr(app_module.migrate, "run",
@@ -522,8 +580,8 @@ def test_main_runs_migration_before_starting_app(monkeypatch):
 
     assert app_module.main([]) == 0
     assert [item if isinstance(item, str) else item[0] for item in order] == [
-        "migrate", "create", "build", "run", "destroy"]
-    assert order[0] == ("migrate", (migrate.app_dir(), migrate.startup_dir()))
+        "dpi", "migrate", "create", "build", "run", "destroy"]
+    assert order[1] == ("migrate", (migrate.app_dir(), migrate.startup_dir()))
 
 
 def test_second_launch_does_not_migrate(monkeypatch):

@@ -236,6 +236,39 @@ def test_failed_sends_become_lamp_silent(tmp_path):
             proc.wait(timeout=10)
 
 
+def test_persists_config_rule():
+    """CLI-переопределения сохраняются только для старого .bat-запуска."""
+    code = (
+        "import sys, types; sys.path.insert(0, 'src'); import ambilight as a\n"
+        "print(a.persists_config(types.SimpleNamespace(seconds=0, config=None)),\n"
+        "      a.persists_config(types.SimpleNamespace(seconds=0, config='c.json')),\n"
+        "      a.persists_config(types.SimpleNamespace(seconds=1, config=None)))\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], cwd=HERE,
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.split() == ["True", "False", "False"]
+
+
+def test_save_config_is_atomic_and_never_raises(engine_module, monkeypatch,
+                                                tmp_path):
+    engine = engine_module
+    target = tmp_path / "config.json"
+    target.write_text('{"ip": "old"}', encoding="utf-8")
+    monkeypatch.setattr(engine, "CONFIG", str(target))
+
+    engine.save_config({"ip": "10.0.0.1"})
+    assert json.loads(target.read_text(encoding="utf-8"))["ip"] == "10.0.0.1"
+    assert not list(tmp_path.glob(".*.tmp"))     # временный файл убран
+
+    def broken(_cfg, _path):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(engine.paths, "save_config", broken)
+    engine.save_config({"ip": "10.0.0.2"})       # OSError не выходит наружу
+    assert json.loads(target.read_text(encoding="utf-8"))["ip"] == "10.0.0.1"
+
+
 def test_pid_file_rule():
     """pid пишем только standalone: не smoke и не --status.
 
@@ -462,4 +495,22 @@ def test_ctrl_c_during_startup_still_writes_status(
     assert engine.main() == 0
     data = json.loads(status.read_text(encoding="utf-8"))
     assert data["state"] == "stopped"
+    assert data["ip"] == "127.0.0.1"
+
+
+def test_already_running_writes_a_status_before_exiting(
+        engine_module, monkeypatch, tmp_path):
+    """Чужой мьютекс: окно должно увидеть already_running, а не «упал»."""
+    engine = engine_module
+    pin_globals(monkeypatch, engine)
+    cfg = write_cfg(tmp_path)
+    status = tmp_path / "status.json"
+    monkeypatch.setattr(engine, "single_instance", lambda: None)
+    monkeypatch.setattr(sys, "argv", [
+        "ambilight.py", "--engine", "--config", str(cfg),
+        "--ip", "127.0.0.1", "--status", str(status)])
+
+    assert engine.main() == 0
+    data = json.loads(status.read_text(encoding="utf-8"))
+    assert data["state"] == "already_running"
     assert data["ip"] == "127.0.0.1"

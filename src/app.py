@@ -33,9 +33,11 @@ DISCOVER_DELAY_MS = 1500
 DISCOVER_POLL_MS = 200
 ACTION_POLL_MS = 200
 RESTART_DELAY_MS = 400
+SAVE_DELAY_MS = 300
 REDISCOVER_AFTER = 30.0
 WINDOW_WIDTH = 380
 WINDOW_HEIGHT = 420
+ZONE_WRAP = WINDOW_WIDTH - 40
 ICON_PATH = Path(__file__).resolve().parent.parent / "assets" / "icon.ico"
 
 # Состояния, после которых сохранённый IP может быть протухшим: через
@@ -58,6 +60,7 @@ STATUS_KEYS = {
     "stopped": "status_stopped",
     "crashed": "status_crashed",
     "starting": "status_starting",
+    "already_running": "status_already_running",
 }
 
 
@@ -122,6 +125,21 @@ def probe_any(ip: str, timeout: float = 0.35) -> discover.Lamp | None:
     )
 
 
+def _enable_dpi_awareness() -> None:
+    """Не давать Windows растягивать окно: при 125 % текст уезжает за край.
+
+    ``SetProcessDpiAwareness(1)`` — системно-DPI-aware. Вызов мог уже
+    случиться (повторный ``main`` в тестах) или shcore отсутствовать —
+    это не ошибка запуска.
+    """
+    try:
+        import ctypes
+
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+
 def focus_existing(title: str) -> None:
     """Показать окно уже запущенного экземпляра — насколько разрешит Windows."""
     try:
@@ -177,6 +195,7 @@ class AmbilightApp:
         self.root.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")
         self.root.resizable(False, False)
         self.root.protocol("WM_DELETE_WINDOW", self.hide)
+        self._set_window_icon()
 
         self._built = False
         self._building = False
@@ -188,6 +207,9 @@ class AmbilightApp:
         self._discover_job: str | None = None
         self._status_job: str | None = None
         self._actions_job: str | None = None
+        self._save_job: str | None = None
+        self._error: str | None = None
+        self._zone_labels: dict[int, ttk.Label] = {}
         self._discovering = False
         self.discovery_done = True
         self._discovery_result: tuple[list[discover.Lamp], str | None] = ([], None)
@@ -270,12 +292,10 @@ class AmbilightApp:
         zones.grid(row=4, column=0, sticky="ew", pady=(0, 6))
         zones.columnconfigure(0, weight=1)
         ttk.Label(zones, text=i18n.tr("zones")).grid(row=0, column=0, sticky="w")
-        self.zone_radio_1 = ttk.Radiobutton(
-            zones, text=i18n.tr("zones_1"), value=1, variable=self.zones_var)
-        self.zone_radio_1.grid(row=1, column=0, sticky="w")
-        self.zone_radio_3 = ttk.Radiobutton(
-            zones, text=i18n.tr("zones_3"), value=3, variable=self.zones_var)
-        self.zone_radio_3.grid(row=2, column=0, sticky="w")
+        self.zone_radio_1 = self._zone_radio(
+            zones, 1, i18n.tr("zones_1"), 1)
+        self.zone_radio_3 = self._zone_radio(
+            zones, 2, i18n.tr("zones_3"), 3)
         ttk.Label(zones, textvariable=self.zone_note_var,
                   wraplength=WINDOW_WIDTH - 30).grid(
             row=3, column=0, sticky="w", pady=(2, 0))
@@ -341,6 +361,22 @@ class AmbilightApp:
             command=self._on_autostart)
         self.autostart_check.grid(row=0, column=1, padx=(10, 0), sticky="w")
 
+    def _zone_radio(self, parent, row: int, text: str, value: int):
+        """Радиокнопка зон: текст в обёртке, чтобы не уезжал за край.
+
+        У ``ttk.Radiobutton`` в Tk 8.6 нет ``wraplength``, поэтому сама
+        кнопка — только кружок, а подпись — отдельный ``ttk.Label`` с
+        переносом; клик по подписи выбирает значение.
+        """
+        radio = ttk.Radiobutton(parent, value=value, variable=self.zones_var)
+        radio.grid(row=row, column=0, sticky="nw", pady=(2, 0))
+        label = ttk.Label(parent, text=text, wraplength=ZONE_WRAP,
+                          justify="left")
+        label.grid(row=row, column=0, sticky="w", padx=(22, 0), pady=(2, 0))
+        label.bind("<Button-1>", lambda _event, v=value: self.zones_var.set(v))
+        self._zone_labels[value] = label
+        return radio
+
     def _scale_row(self, parent, row: int, label: str, variable,
                    low: float, high: float, step: float,
                    value_var: tk.StringVar):
@@ -375,6 +411,7 @@ class AmbilightApp:
         """Создать виджеты и заполнить их настройками из конфига."""
         if self._built:
             return
+        self._sync_autostart()
         self._make_vars()
         self._build_widgets()
         self.apply(self.settings)
@@ -448,13 +485,31 @@ class AmbilightApp:
         except OSError as exc:
             self._set_error(str(exc))
 
+    def _schedule_save(self) -> None:
+        """Записать настройки через :data:`SAVE_DELAY_MS`, не на каждый пиксель.
+
+        Слайдер шлёт событие на каждое движение; ``fsync`` на каждое из них
+        заметно грел диск. Пачка изменений даёт одну запись.
+        """
+        if self._save_job is not None:
+            self._cancel(self._save_job)
+        self._save_job = self._after(SAVE_DELAY_MS, self._flush_save)
+
+    def _flush_save(self) -> None:
+        """Записать отложенные настройки сейчас (таймер ещё мог не сработать)."""
+        if self._save_job is not None:
+            self._cancel(self._save_job)
+            self._save_job = None
+        self._save()
+
     def _on_change(self, *_args) -> None:
         if self._building or self._quitting or not self._built:
             return
+        self._clear_error()
         self.settings = self._collect_settings().clamp()
         self._refresh_zone_note()
         self._refresh_value_labels()
-        self._save()
+        self._schedule_save()
         if self.supervisor.is_running():
             self._schedule_restart()
 
@@ -479,23 +534,66 @@ class AmbilightApp:
             self.hint_label.grid()
         else:
             self.hint_label.grid_remove()
+        self._fit_size()
 
     def _set_error(self, text: str) -> None:
-        """Показать текст ошибки в строке статуса (без исключения)."""
-        self.status_var.set(text or i18n.tr("not_found"))
+        """Показать текст ошибки, переживающий следующий опрос статуса."""
+        self._error = text or i18n.tr("not_found")
+        if hasattr(self, "status_var"):
+            self.status_var.set(self._error)
 
-    def _autostart_target(self) -> Path:
+    def _clear_error(self) -> None:
+        """Ошибка снимается только явным действием пользователя."""
+        self._error = None
+
+    def _autostart_target(self) -> tuple[Path, tuple[str, ...]]:
+        """Что именно прописать в Run: exe или pythonw + скрипт.
+
+        В собранном виде — сам ``.exe``. В исходниках ``sys.executable`` —
+        это ``python.exe``, и запуск голого ``.py`` в Run не работает:
+        нужен ``pythonw.exe`` и путь к ``app.py`` отдельным аргументом.
+        """
         if getattr(sys, "frozen", False):
-            return Path(sys.executable)
-        return Path(os.path.abspath(__file__))
+            return Path(sys.executable), ()
+        exe = Path(sys.executable)
+        pythonw = exe.with_name("pythonw.exe")
+        if not pythonw.is_file():
+            pythonw = exe
+        return pythonw, (str(Path(os.path.abspath(__file__))),)
+
+    def _sync_autostart(self) -> None:
+        """Сверить галочку с реестром и переписать запись после переезда.
+
+        Галочка показывает правду реестра, а не то, что когда-то записали
+        в конфиг. Если наше значение есть, но ведёт на другой путь (exe
+        перенесли), оно переписывается на текущий — иначе автозапуск
+        молча запускал бы старую копию.
+        """
+        target = self._autostart_target()
+        try:
+            enabled = autostart.is_enabled(*target)
+            if not enabled and autostart.is_registered():
+                autostart.enable(*target)
+                enabled = True
+        except OSError:
+            return
+        if self.settings.autostart == enabled:
+            return
+        self.settings = Settings.from_dict(
+            {**self.settings.to_dict(), "autostart": enabled})
+        try:
+            paths.save_config(self.settings.clamp().to_dict(), self.config_path)
+        except OSError:
+            pass
 
     def _on_autostart(self) -> None:
         if self._building or self._quitting:
             return
+        self._clear_error()
         want = bool(self.autostart_var.get())
         try:
             if want:
-                autostart.enable(self._autostart_target())
+                autostart.enable(*self._autostart_target())
             else:
                 autostart.disable()
         except OSError as exc:
@@ -522,6 +620,7 @@ class AmbilightApp:
 
     def toggle_pause(self) -> None:
         """Пауза/продолжение: файл-флаг движку и ``paused`` в конфиге."""
+        self._clear_error()
         paused = not self.settings.paused
         if not self._write_pause_flag(paused):
             return
@@ -567,7 +666,9 @@ class AmbilightApp:
         работает, новые изменения только ставят флаг ``pending``: пачка
         событий слайдера даёт максимум один дополнительный перезапуск.
         """
-        self._restart_job = None
+        if self._restart_job is not None:
+            self._cancel(self._restart_job)
+            self._restart_job = None
         if self._quitting or not self.supervisor.is_running():
             return
         if self._restart_running:
@@ -594,6 +695,7 @@ class AmbilightApp:
         self._actions.put(("restart_done", error))
 
     def _restart_engine_now(self) -> None:
+        self._clear_error()
         if not self.settings.ip.strip():
             return
         if self._restart_running:
@@ -647,6 +749,7 @@ class AmbilightApp:
     def _offer_rediscovery(self) -> None:
         self._rediscovery_offered = True
         self.hint_var.set(i18n.tr("lan_hint"))
+        self._fit_size()
         try:
             # без focus_set(): он выдёргивал курсор из поля ручного IP
             self.find_button.configure(default="active")
@@ -657,7 +760,9 @@ class AmbilightApp:
         self._status_job = None
         if self._quitting:
             return
-        if self._discovering:
+        if self._error is not None:
+            self.status_var.set(self._error)   # ошибка ждёт действия человека
+        elif self._discovering:
             pass                          # «Ищу лампы…» важнее статуса движка
         elif not self.settings.ip.strip():
             self.set_status({"state": "stopped"})
@@ -675,6 +780,7 @@ class AmbilightApp:
         """Начать поиск ламп в фоне; окно при этом не блокируется."""
         if self._discovering or self._quitting:
             return
+        self._clear_error()
         self._discovering = True
         self.discovery_done = False
         self._discovery_result = ([], None)
@@ -710,25 +816,29 @@ class AmbilightApp:
 
     def _finish_discovery(self, lamps: list[discover.Lamp],
                           error: str | None) -> None:
-        if error:
-            self._set_error(error)
-            self._show_manual_entry()
-            return
-        if not lamps:
-            self.status_var.set("● " + i18n.tr("not_found"))
-            self.hint_var.set(i18n.tr("lan_hint"))
-            self._show_manual_entry()
-        elif len(lamps) == 1:
-            self._use_lamp(lamps[0])
-        else:
-            self.hint_var.set(i18n.tr("found_many"))
-            self._show_lamp_list(lamps)
+        try:
+            if error:
+                self._set_error(error)
+                self._show_manual_entry()
+                return
+            if not lamps:
+                self.status_var.set("● " + i18n.tr("not_found"))
+                self.hint_var.set(i18n.tr("lan_hint"))
+                self._show_manual_entry()
+            elif len(lamps) == 1:
+                self._use_lamp(lamps[0])
+            else:
+                self.hint_var.set(i18n.tr("found_many"))
+                self._show_lamp_list(lamps)
+        finally:
+            self._fit_size()
 
     def _show_manual_entry(self) -> None:
         self.manual_frame.grid(row=1, column=0, sticky="ew", pady=(4, 0))
-        self._fit_height()
+        self._fit_size()
 
     def _use_lamp(self, lamp: discover.Lamp) -> None:
+        self._clear_error()
         self.settings = Settings.from_dict({
             **self.settings.to_dict(),
             "ip": lamp.ip,
@@ -786,18 +896,38 @@ class AmbilightApp:
 
     # --- трей и окно -----------------------------------------------------
 
-    def _tray_image(self):
-        try:
-            from PIL import Image
-        except Exception:
-            return None
+    @staticmethod
+    def _icon_path() -> Path | None:
+        """Путь к ``assets/icon.ico``: рядом с исходниками или в onefile."""
         candidates = [ICON_PATH]
         bundle = getattr(sys, "_MEIPASS", None)   # onefile: assets рядом с exe
         if bundle:
             candidates.append(Path(bundle) / "assets" / "icon.ico")
         for path in candidates:
-            if not path.is_file():
+            try:
+                if path.is_file():
+                    return path
+            except OSError:
                 continue
+        return None
+
+    def _set_window_icon(self) -> None:
+        """Значок окна и панели задач — лампа, а не перо Tk."""
+        path = self._icon_path()
+        if path is None:
+            return
+        try:
+            self.root.iconbitmap(default=str(path))
+        except tk.TclError:
+            pass
+
+    def _tray_image(self):
+        try:
+            from PIL import Image
+        except Exception:
+            return None
+        path = self._icon_path()
+        if path is not None:
             try:
                 with Image.open(path) as image:
                     return image.copy()
@@ -884,6 +1014,7 @@ class AmbilightApp:
             self.root.focus_force()
         except tk.TclError:
             pass
+        self._fit_size()
 
     def hide(self) -> None:
         """Крестик сворачивает окно в трей, движок продолжает работать."""
@@ -900,15 +1031,21 @@ class AmbilightApp:
         else:
             self.advanced_frame.grid_remove()
             self.advanced_button.configure(text="▸ " + i18n.tr("advanced"))
-        self._fit_height()
+        self._fit_size()
 
-    def _fit_height(self) -> None:
+    def _fit_size(self) -> None:
+        """Подогнать окно под содержимое — и по ширине, и по высоте.
+
+        При 125 % подписи зон и кнопка «Найти» не влезают в 380 px, поэтому
+        ширина тоже берётся не меньше запрошенной виджетами, а не жёстко 380.
+        """
         if self._quitting or self.root.state() == "withdrawn":
             return
         try:
             self.root.update_idletasks()
+            width = max(WINDOW_WIDTH, self.root.winfo_reqwidth())
             height = max(WINDOW_HEIGHT, self.root.winfo_reqheight())
-            self.root.geometry(f"{WINDOW_WIDTH}x{height}")
+            self.root.geometry(f"{width}x{height}")
         except tk.TclError:
             pass
 
@@ -947,6 +1084,7 @@ class AmbilightApp:
         self._discover_job = None
         self._status_job = None
         self._actions_job = None
+        self._save_job = None
 
     def _fallback_without_tray(self) -> None:
         """Трея нет — крестик должен выходить, а ``--minimized`` не прятать окно."""
@@ -978,6 +1116,7 @@ class AmbilightApp:
         if self._quitting:
             return
         self._quitting = True
+        self._flush_save()
         self._cancel_jobs()
         try:
             self.supervisor.shutdown()
@@ -992,6 +1131,7 @@ class AmbilightApp:
     def destroy(self) -> None:
         """Закрыть окно без остановки движка (для тестов и повторного входа)."""
         self._quitting = True
+        self._flush_save()
         self._cancel_jobs()
         self._stop_tray()
         try:
@@ -1002,6 +1142,7 @@ class AmbilightApp:
 
 def main(argv: list[str] | None = None) -> int:
     """Точка входа: ``--engine`` — движок, иначе окно."""
+    _enable_dpi_awareness()
     arguments = list(sys.argv[1:] if argv is None else argv)
     if "--engine" in arguments:
         import ambilight

@@ -20,6 +20,8 @@ import traceback
 import mss
 import numpy as np
 
+import paths
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG = os.path.join(HERE, "config.json")
 PIDFILE = os.path.join(HERE, "ambilight.pid")
@@ -684,8 +686,17 @@ def load_config():
 
 
 def save_config(cfg):
-    with open(CONFIG, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    """Атомарно записать настройки; сбой записи движок не валит.
+
+    Прямой ``open(..., "w")`` на месте ``config.json`` оставлял обрезанный
+    файл при падении в момент записи, а ``OSError`` убивал движок сразу
+    после рукопожатия. :func:`paths.save_config` пишет временный файл и
+    подменяет целевой через ``os.replace``.
+    """
+    try:
+        paths.save_config(cfg, CONFIG)
+    except OSError:
+        pass
 
 
 # ---------- состояние для свёрнутого окна ----------
@@ -878,12 +889,28 @@ def _rainbow(n):
 
 def single_instance():
     """Не даём запустить второй экземпляр: именованный мьютекс Windows."""
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool,
+                                      ctypes.c_wchar_p]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     handle = kernel32.CreateMutexW(None, False, "Local\\AmbilightAmbient")
-    if kernel32.GetLastError() == 183:      # ERROR_ALREADY_EXISTS
+    if not handle:
+        return None
+    if ctypes.get_last_error() == 183:      # ERROR_ALREADY_EXISTS
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
         return None
     return handle
+
+
+def persists_config(args):
+    """Сохранять ли CLI-переопределения в ``config.json``.
+
+    В режиме окна (``--config``) файлом владеет GUI: движок не должен
+    перезаписывать его и терять чужие изменения. ``--seconds`` — проверка,
+    а не рабочий режим. Остаётся только старый запуск из ``.bat``.
+    """
+    return not args.seconds and not args.config
 
 
 def writes_pid(seconds, status):
@@ -939,8 +966,12 @@ def main():
     ip = args.ip
 
     if args.probe:
-        with mss.MSS() as sct:
-            cols, lums = grab_zones(sct, sct.monitors[1], args.mode, args.top, args.zones)
+        try:
+            with mss.MSS() as sct:
+                cols, lums = grab_zones(sct, sct.monitors[1], args.mode, args.top, args.zones)
+        except Exception as exc:
+            _say("захват экрана недоступен: %s" % (str(exc) or exc.__class__.__name__))
+            return 1
         area = f"верхние {args.top*100:.0f} %" if args.mode == "top" else args.mode
         _say(f"площадь: {area}, зон: {len(cols)}")
         for i, (c, l) in enumerate(zip(cols, lums), 1):
@@ -1021,6 +1052,10 @@ def main():
             mutex = single_instance()
             if mutex is None:
                 _say("уже запущено в другом экземпляре — выхожу")
+                # Окно должно показать «уже работает», а не «движок упал»:
+                # завершение дочернего процесса само по себе выглядит как крах.
+                write_status(args.status, status_payload(
+                    "already_running", ip, False, 0.0))
                 return 0
 
         udp = Udp(ip)
@@ -1034,9 +1069,9 @@ def main():
         cfg.update(fps=args.fps, mode=args.mode, top=args.top,
                    zones=args.zones, bright=args.bright, saturation=args.saturation,
                    smooth_ms=args.smooth_ms)
-        if not args.seconds:
-            # запуск с --seconds — это проверка, а не рабочий режим:
-            # настройки из теста не должны оседать в config.json
+        if persists_config(args):
+            # запуск с --seconds или --config — это проверка/режим окна:
+            # настройки из CLI не должны оседать в config.json
             save_config(cfg)
         if writes_pid(args.seconds, args.status):
             # pid нужен только старому .bat-запуску: в режиме окна процессом
@@ -1107,7 +1142,17 @@ def main():
 
         emit_status(force=True)
 
-        with mss.MSS() as sct:
+        try:
+            screen = mss.MSS()
+        except Exception as exc:
+            if not args.seconds:
+                raise
+            # CI-раннер без рабочего стола: проверяем контракт status.json,
+            # а не наличие экрана — релиз не должен падать из-за этого.
+            _say("захват экрана недоступен: %s" % (str(exc) or exc.__class__.__name__))
+            finish_status()
+            return 0
+        with screen as sct:
             monitor = sct.monitors[1]
             while True:
                 if args.seconds and time.time() - started > args.seconds:
@@ -1115,7 +1160,15 @@ def main():
                 if _shutting_down or os.path.exists(stop_flag):
                     break
 
-                got = grab_zones(sct, monitor, args.mode, args.top, args.zones)
+                try:
+                    got = grab_zones(sct, monitor, args.mode, args.top, args.zones)
+                except Exception as exc:
+                    if not args.seconds:
+                        raise
+                    error_text = str(exc) or exc.__class__.__name__
+                    _say("захват экрана недоступен: %s" % error_text)
+                    finish_status()
+                    return 0
                 cols = [[*c] for c in got[0]]
                 lums = [float(x) for x in got[1]]
                 now = time.perf_counter()

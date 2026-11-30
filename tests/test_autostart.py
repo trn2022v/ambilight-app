@@ -74,6 +74,26 @@ def test_is_enabled_is_false_for_another_binary(run_value):
     assert not autostart.is_enabled(Path(r"C:\Other\SomethingElse.exe"))
 
 
+def test_source_launch_writes_pythonw_and_script(run_value):
+    """Из исходников Run должен звать pythonw с app.py, а не голый .py."""
+    exe = Path(r"C:\Python311\pythonw.exe")
+    script = r"C:\Apps\ambilight-app\src\app.py"
+
+    autostart.enable(exe, script)
+
+    assert _raw_value(run_value.name) == f"{exe} {script} --minimized"
+    assert autostart.is_enabled(exe, script)
+    assert not autostart.is_enabled(exe, r"C:\Other\app.py")
+    assert not autostart.is_enabled(Path(r"C:\Other\pythonw.exe"), script)
+
+
+def test_is_registered_reports_a_value_even_at_another_path(run_value):
+    assert autostart.is_registered() is False
+    autostart.enable(Path(r"C:\Old\Ambilight.exe"))
+    assert autostart.is_registered() is True
+    assert not autostart.is_enabled(Path(r"C:\New\Ambilight.exe"))
+
+
 def test_is_enabled_compares_normalised_path(run_value):
     autostart.enable(Path(r"C:\Apps\Ambilight.exe"))
     assert autostart.is_enabled(Path("c:/apps/ambilight.exe"))

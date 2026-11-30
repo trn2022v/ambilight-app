@@ -78,6 +78,32 @@ def test_crashed_engine_reports_crashed(tmp_path):
         sup.stop()
 
 
+def test_fresh_already_running_is_reported_not_crashed(tmp_path):
+    """Дочерний процесс, увидевший чужой мьютекс, не должен выглядеть крахом."""
+    sup = supervisor.Supervisor([], tmp_path / "c.json", tmp_path / "l.log",
+                                tmp_path / "s.json", tmp_path / "p.flag")
+    (tmp_path / "s.json").write_text(json.dumps(
+        {"ts": time.time(), "state": "already_running", "ip": "192.168.1.10"}),
+        encoding="utf-8")
+
+    assert sup.status()["state"] == "already_running"
+
+    # Ребёнок уже вышел, файл протух — это всё ещё не «упал»: Restart
+    # зациклил бы запуск, пока жив чужой движок.
+    (tmp_path / "s.json").write_text(
+        '{"ts": 0, "state": "already_running"}', encoding="utf-8")
+    assert sup.status()["state"] == "already_running"
+
+
+def test_stale_already_running_falls_back_to_crashed(tmp_path):
+    sup = supervisor.Supervisor([], tmp_path / "c.json", tmp_path / "l.log",
+                                tmp_path / "s.json", tmp_path / "p.flag")
+    (tmp_path / "s.json").write_text(
+        '{"ts": 0, "state": "already_running"}', encoding="utf-8")
+
+    assert sup.status()["state"] == "crashed"
+
+
 def test_start_is_idempotent(sup):
     sup.start()
     wait_state(sup, "connected")
@@ -161,8 +187,8 @@ def test_status_starting_until_engine_writes_first_status(tmp_path):
         sup.stop()
 
 
-def test_stale_status_file_while_running_is_starting(tmp_path):
-    """Файл старше 10 с при живом процессе — движок ещё не отчитался."""
+def test_stale_status_after_a_fresh_one_is_crashed(tmp_path):
+    """Свежий статус был, потом файл протух при живом процессе — движок завис."""
     sup = make_supervisor(tmp_path, "--tick", "30")
     try:
         sup.start()
@@ -171,8 +197,20 @@ def test_stale_status_file_while_running_is_starting(tmp_path):
             json.dumps({"ts": 0, "state": "connected", "ip": "192.168.1.10"}),
             encoding="utf-8")
         data = sup.status()
-        assert data["state"] == "starting"
+        assert data["state"] == "crashed"
         assert data["ip"] == "192.168.1.10"      # прочие ключи сохраняются
+    finally:
+        sup.stop()
+
+
+def test_stale_status_without_any_fresh_status_is_starting(tmp_path):
+    """Пока движок ни разу не отчитался, протухший файл не значит «упал»."""
+    sup = make_supervisor(tmp_path, "--first-delay", "5")
+    try:
+        sup.start()
+        sup.status_path.write_text(
+            json.dumps({"ts": 0, "state": "connected"}), encoding="utf-8")
+        assert sup.status()["state"] == "starting"
     finally:
         sup.stop()
 

@@ -52,7 +52,7 @@ jobs:
           $payload = Get-Content -Raw -LiteralPath $status | ConvertFrom-Json
           $known = @(
             "starting", "connected", "tcp", "tcp_fallback", "silent",
-            "lamp_silent", "paused", "stopped", "crashed"
+            "lamp_silent", "paused", "stopped", "crashed", "already_running"
           )
           if ($payload.state -notin $known) {
             throw "unexpected status state: '$($payload.state)'"

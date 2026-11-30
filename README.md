@@ -21,7 +21,8 @@ TCP-резерв — 1 кадр в 1,5 секунды: цвет остаётся
 
 Возможности:
 
-- окно настроек на 380×420: лампа, статус, зоны, яркость, насыщенность, полоса;
+- компактное окно настроек (около 380×420 при масштабе 100 %, растёт под
+  длинные подписи): лампа, статус, зоны, яркость, насыщенность, полоса;
 - автопоиск лампы и ручной ввод IP;
 - пауза (лампа в тёплом белом, крутилка свободна) и мгновенное продолжение;
 - значок в трее: открыть, пауза, выход;
@@ -104,13 +105,13 @@ Get-FileHash .\Ambilight.exe -Algorithm SHA256
 Нужны Windows и Python 3.11 (x64).
 
 ```powershell
-git clone https://github.com/<ваш-аккаунт>/ambilight-app.git ambilight-app
+git clone https://github.com/valentin-tuyrin/ambilight-app.git ambilight-app
 cd ambilight-app
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-Замените `<ваш-аккаунт>` на аккаунт, где опубликован репозиторий, — или скачайте
-ZIP с исходниками со страницы Releases и распакуйте его.
+Если репозиторий живёт в другом аккаунте, замените `valentin-tuyrin` на его
+имя — или скачайте ZIP с исходниками со страницы Releases и распакуйте его.
 
 `build.ps1` создаст окружение `build-venv`, поставит зафиксированные версии из
 `requirements.txt` и `requirements-dev.txt` (PyInstaller тоже зафиксирован),
@@ -156,11 +157,12 @@ falls back to TCP at one frame per 1.5 s — the colors are there, the motion is
 not. The lamp is discovered automatically by scanning the local /24 subnet on
 TCP 55443 and checking the model (`lamp*`); manual IP entry is only a fallback.
 
-Features: a single 380×420 settings window, auto-discovery, pause (lamp goes
-warm white, the physical dial stays responsive), tray icon (open / pause /
-exit), autostart at login without administrator rights, RU/EN UI chosen by the
-system language, and import of settings from the old script-based install on
-first run.
+Features: a compact settings window (about 380×420 at 100% scale, wider
+when labels need it), auto-discovery, pause (lamp goes warm white, the
+physical dial stays responsive), tray icon (open / pause / exit), autostart
+at login without administrator rights, RU/EN UI chosen by the system
+language, and import of settings from the old script-based install on first
+run.
 
 <!-- Screenshot -->
 ![Ambilight window](docs/screenshot.png)
@@ -226,13 +228,13 @@ logs and status in `%LOCALAPPDATA%\Ambilight\`.
 Windows and Python 3.11 (x64):
 
 ```powershell
-git clone https://github.com/<your-account>/ambilight-app.git ambilight-app
+git clone https://github.com/valentin-tuyrin/ambilight-app.git ambilight-app
 cd ambilight-app
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-Replace `<your-account>` with the account that hosts this repository, or
-download the source ZIP from the Releases page.
+If the repository lives under a different account, replace `valentin-tuyrin`
+with its name, or download the source ZIP from the Releases page.
 
 `build.ps1` creates `build-venv`, installs the pinned `requirements.txt` and
 `requirements-dev.txt` (PyInstaller is pinned there too), and produces

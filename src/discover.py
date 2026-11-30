@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import socket
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -61,7 +62,14 @@ def probe(ip: str, timeout: float = 0.35) -> Lamp | None:
         sock.connect((ip, TCP_PORT))
         sock.sendall(_QUERY)
         buf = b""
+        deadline = time.monotonic() + timeout
         while b"\r\n" not in buf and len(buf) < 4096:
+            # Общий дедлайн, а не таймаут на каждый recv: иначе медленная
+            # или молчащая служба держит поток в разы дольше timeout.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sock.settimeout(remaining)
             chunk = sock.recv(1024)
             if not chunk:
                 break
@@ -109,8 +117,8 @@ def find_lamps(
             lamp = probe(ip, timeout=timeout)
             if isinstance(lamp, Lamp) and lamp.model.startswith("lamp"):
                 return lamp
-        except Exception:
-            pass
+        except OSError:
+            pass                    # недоступный адрес — не повод для скан
         return None
 
     lamps: list[Lamp] = []
