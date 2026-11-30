@@ -284,12 +284,16 @@ def test_read_front_handles_missing_broken_and_out_of_range(tmp_path):
     assert ambilight.read_front(path) == (61, 4100)
 
 
-class FakeTcp:
+class FakeSender:
+    """Подмена ``_fire``: callable(method, params) -> bool."""
+
     def __init__(self):
         self.sent = []
         self.broken = False
+        self.connections = 0
 
-    def cmd(self, method, params):
+    def __call__(self, method, params):
+        self.connections += 1          # каждое «отправлено» — новое соединение
         if self.broken:
             return False
         self.sent.append((method, params))
@@ -300,29 +304,30 @@ def test_front_light_waits_for_the_first_successful_read(tmp_path):
     import ambilight
 
     path = tmp_path / "front.json"
-    front = ambilight.FrontLight(path, 40, 3000)
-    tcp = FakeTcp()
+    sender = FakeSender()
+    front = ambilight.FrontLight(path, 40, 3000, send=sender)
 
-    assert front.tick(tcp, now=10.0) is None            # файла ещё нет
+    assert front.tick(now=10.0) is None                 # файла ещё нет
     path.write_text('{"bright": 45, "ct": 3100}', encoding="utf-8")
     front.poll(now=10.1)
-    assert front.tick(tcp, now=10.2) == "set_bright"
-    assert tcp.sent[0] == ("set_bright", [45, "smooth", 200])
+    assert front.tick(now=10.2) == "set_bright"
+    assert sender.sent[0] == ("set_bright", [45, "smooth", 200])
 
 
 def test_front_light_sends_at_most_one_command_per_second():
     import ambilight
 
-    front = ambilight.FrontLight(None, 40, 3000)
+    sender = FakeSender()
+    front = ambilight.FrontLight(None, 40, 3000, send=sender)
     front.seen = True
-    tcp = FakeTcp()
 
-    assert front.tick(tcp, now=10.0) == "set_bright"
-    assert front.tick(tcp, now=10.50) is None          # рано для TCP-квоты
-    assert front.tick(tcp, now=11.0) == "set_ct_abx"
-    assert front.tick(tcp, now=11.5) is None           # то же самое — молчим
-    assert tcp.sent == [("set_bright", [40, "smooth", 200]),
-                        ("set_ct_abx", [3000, "smooth", 200])]
+    assert front.tick(now=10.0) == "set_bright"
+    assert front.tick(now=10.50) is None          # рано для TCP-квоты
+    assert front.tick(now=11.0) == "set_ct_abx"
+    assert front.tick(now=11.5) is None           # то же самое — молчим
+    assert sender.sent == [("set_bright", [40, "smooth", 200]),
+                           ("set_ct_abx", [3000, "smooth", 200])]
+    assert sender.connections == 2                # по соединению на команду
 
 
 def test_a_later_value_replaces_a_pending_one(tmp_path):
@@ -331,33 +336,33 @@ def test_a_later_value_replaces_a_pending_one(tmp_path):
 
     path = tmp_path / "front.json"
     path.write_text('{"bright": 20, "ct": 3000}', encoding="utf-8")
-    front = ambilight.FrontLight(path, 40, 4000)
+    sender = FakeSender()
+    front = ambilight.FrontLight(path, 40, 4000, send=sender)
     front.poll(now=10.0)
-    tcp = FakeTcp()
 
-    assert front.tick(tcp, now=10.1) == "set_bright"   # 20
+    assert front.tick(now=10.1) == "set_bright"   # 20
     path.write_text('{"bright": 21, "ct": 3000}', encoding="utf-8")
     front.poll(now=10.3)
     path.write_text('{"bright": 30, "ct": 3000}', encoding="utf-8")
     front.poll(now=10.6)
-    assert front.tick(tcp, now=11.2) == "set_bright"   # не 21, а 30
-    assert front.tick(tcp, now=12.3) == "set_ct_abx"
-    assert tcp.sent == [("set_bright", [20, "smooth", 200]),
-                        ("set_bright", [30, "smooth", 200]),
-                        ("set_ct_abx", [3000, "smooth", 200])]
+    assert front.tick(now=11.2) == "set_bright"   # не 21, а 30
+    assert front.tick(now=12.3) == "set_ct_abx"
+    assert sender.sent == [("set_bright", [20, "smooth", 200]),
+                           ("set_bright", [30, "smooth", 200]),
+                           ("set_ct_abx", [3000, "smooth", 200])]
 
 
 def test_front_light_survives_a_failed_send():
     import ambilight
 
-    front = ambilight.FrontLight(None, 40, 3000)
+    sender = FakeSender()
+    sender.broken = True
+    front = ambilight.FrontLight(None, 40, 3000, send=sender)
     front.seen = True
-    tcp = FakeTcp()
-    tcp.broken = True
 
-    assert front.tick(tcp, now=10.0) is None            # ошибка не выходит
-    tcp.broken = False
-    assert front.tick(tcp, now=11.0) == "set_bright"    # повтор после сбоя
-    assert front.tick(tcp, now=12.0) == "set_ct_abx"
-    assert tcp.sent == [("set_bright", [40, "smooth", 200]),
-                        ("set_ct_abx", [3000, "smooth", 200])]
+    assert front.tick(now=10.0) is None            # ошибка не выходит
+    sender.broken = False
+    assert front.tick(now=11.0) == "set_bright"    # повтор после сбоя
+    assert front.tick(now=12.0) == "set_ct_abx"
+    assert sender.sent == [("set_bright", [40, "smooth", 200]),
+                           ("set_ct_abx", [3000, "smooth", 200])]

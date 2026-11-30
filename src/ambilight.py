@@ -722,19 +722,22 @@ class FrontLight:
     команды не трогают физическую крутилку. Дальше — только по изменению
     файла: повтор той же пары не шлёт команду.
 
-    Команды идут по TCP: Chroma-сессия UDP пропускает ``bg_*``,
-    ``set_segment_rgb`` и ``set_ct_abx``, но ``set_bright`` молча теряет.
-    По TCP работают обе команды даже при живом цветовом потоке. Квота
-    лампы — около 60 команд в минуту, поэтому между отправками не меньше
-    :data:`FRONT_GAP` секунды: перетаскивание слайдера схлопывается в одну
-    команду в секунду, а последнее значение доезжает не позже секунды
-    после отпускания. Неудачная отправка не меняет цветовой цикл и не
-    бросает исключение наружу; она повторяется на следующем тике, чтобы
+    Команды идут по TCP отдельным соединением на каждую команду
+    (``_fire``): Chroma-сессия UDP пропускает ``bg_*``, ``set_segment_rgb``
+    и ``set_ct_abx``, но ``set_bright`` молча теряет. Долгоживущий TCP-сокет
+    лампе не годится: пока цветовой поток идёт по UDP, TCP простаивает,
+    лампа его закрывает, и запись в полузакрытый сокет не поднимает ошибку —
+    команда «успешна», но не доходит. Свежее соединение на команду работает.
+    Квота лампы — около 60 команд в минуту, поэтому между отправками не
+    меньше :data:`FRONT_GAP` секунды: перетаскивание слайдера схлопывается
+    в одну команду в секунду, а последнее значение доезжает не позже
+    секунды после отпускания. Неудачная отправка не меняет цветовой цикл и
+    не бросает исключение наружу; она повторяется на следующем тике, чтобы
     значения доехали, когда лампа снова ответит.
     """
 
     def __init__(self, path, bright=60, ct=4000, gap=FRONT_GAP,
-                 poll=FRONT_POLL):
+                 poll=FRONT_POLL, send=None):
         self.path = path
         bright = _front_int(bright, *FRONT_BRIGHT_RANGE)
         ct = _front_int(ct, *FRONT_CT_RANGE)
@@ -742,6 +745,8 @@ class FrontLight:
                        4000 if ct is None else ct)
         self.gap = gap
         self.poll_interval = poll
+        # callable(method, params) -> bool; в движке это _fire(ip, ...)
+        self.send = send
         self.last_read = 0.0
         self.last_send = 0.0
         self.sent_bright = None
@@ -760,9 +765,9 @@ class FrontLight:
             self.target = data
             self.seen = True
 
-    def tick(self, tcp, now):
-        """Отправить не более одной команды по TCP; вернуть её имя/``None``."""
-        if not self.seen:
+    def tick(self, now):
+        """Отправить не более одной команды; вернуть её имя или ``None``."""
+        if not self.seen or self.send is None:
             return None
         if now - self.last_send < self.gap:
             return None
@@ -775,7 +780,7 @@ class FrontLight:
             return None
         self.last_send = now
         try:
-            ok = tcp.cmd(method, params)
+            ok = self.send(method, params)
         except Exception:
             # Файл мог исчезнуть, лампа — моргнуть: цвет и сессия важнее.
             ok = False
@@ -1150,7 +1155,8 @@ def main():
     error_text = ""
     front = FrontLight(
         args.front_file or str(paths.front_file_path(args.status or CONFIG)),
-        cfg.get("front_bright", 60), cfg.get("front_ct", 4000))
+        cfg.get("front_bright", 60), cfg.get("front_ct", 4000),
+        send=lambda method, params: _fire(ip, method, params))
 
     def finish_status():
         """Чистый выход — stopped; пауза важнее и в последней записи."""
@@ -1362,7 +1368,7 @@ def main():
                 # передний свет: файл окна, TCP. Ошибки внутри FrontLight,
                 # цветовой цикл о них не знает; UDP-сессия не участвует.
                 front.poll(now)
-                front.tick(tcp, now)
+                front.tick(now)
 
                 # по TCP квота ~60 команд в минуту, поэтому резерв — кадр в 1.5 с
                 can_send = udp.token is not None or (wall - tcp_last >= 1.5)
