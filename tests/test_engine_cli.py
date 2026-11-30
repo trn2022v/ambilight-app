@@ -132,22 +132,34 @@ def test_engine_leaves_pause_and_keeps_running(tmp_path):
 
 
 def test_compute_state_contract():
-    """paused > lamp_silent > connected/tcp_fallback — ровно по контракту."""
+    """paused > отказы > connected/tcp_fallback; тишина без попыток — не ошибка."""
     code = (
         "import sys; sys.path.insert(0, 'src'); import ambilight as a\n"
         "now = 1000.0\n"
-        "print(a.compute_state(True, False, 0, now))\n"
-        "print(a.compute_state(True, True, now, now))\n"
-        "print(a.compute_state(False, True, now, now))\n"
-        "print(a.compute_state(False, False, now, now))\n"
-        "print(a.compute_state(False, True, now - 11, now))\n"
-        "print(a.compute_state(False, True, now - 9, now))\n"
+        "print(a.compute_state(True, False, 0, 0, 0, now))\n"
+        "print(a.compute_state(False, True, 0, 0, 0, now))\n"
+        "print(a.compute_state(False, False, 0, 0, 0, now))\n"
+        "print(a.compute_state(False, True, now - 100, 0, now - 100, now))\n"
+        "print(a.compute_state(False, True, now - 5, now - 1, now - 1, now))\n"
+        "print(a.compute_state(False, False, now - 5, now - 1, now - 1, now))\n"
+        "print(a.compute_state(False, True, now - 5, now - 4, now - 1, now))\n"
+        "print(a.compute_state(False, True, now - 11, 0, now - 1, now))\n"
+        "print(a.compute_state(False, True, now - 30, now - 20, now - 20, now))\n"
     )
     proc = subprocess.run([sys.executable, "-c", code], cwd=HERE,
                           capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.split() == ["paused", "paused", "connected",
-                                   "tcp_fallback", "lamp_silent", "connected"]
+    assert proc.stdout.split() == [
+        "paused",          # пауза важнее всего
+        "connected",       # попыток не было — простой, не ошибка
+        "tcp_fallback",    # простой без UDP-сессии
+        "connected",       # долгий простой после успеха — всё ещё норма
+        "connected",       # свежий отказ (< 3 с) — ещё не «молчит»
+        "tcp_fallback",    # то же на TCP
+        "lamp_silent",     # серия отказов живёт > 3 с
+        "lamp_silent",     # успеха нет > 10 с, попытки продолжаются
+        "connected",       # отказ брошен, попыток нет 10 с — снова простой
+    ]
 
 
 def test_helpers_are_safe_on_bad_paths(tmp_path):
@@ -169,8 +181,85 @@ def test_helpers_are_safe_on_bad_paths(tmp_path):
     assert json.loads(ok.read_text(encoding="utf-8"))["state"] == "x"
 
 
+def test_failed_sends_become_lamp_silent(tmp_path):
+    """Попытки идут и падают дольше 3 с — только это «лампа не отвечает»."""
+    cfg = write_cfg(tmp_path)
+    status = tmp_path / "status.json"
+    # 8 с: на этой машине первый TCP-коннект к loopback идёт ~2 с,
+    # поэтому серия отказов успевает перерасти порог 3 с до выхода.
+    proc = subprocess.Popen(ENGINE + ["--engine", "--config", str(cfg),
+                                      "--ip", "127.0.0.1", "--seconds", "8",
+                                      "--status", str(status)])
+    states = []
+    try:
+        deadline = time.time() + 30
+        while time.time() < deadline and proc.poll() is None:
+            if status.exists():
+                try:
+                    data = json.loads(status.read_text(encoding="utf-8"))
+                except ValueError:
+                    data = {}
+                if data.get("state") and (not states or states[-1] != data["state"]):
+                    states.append(data["state"])
+                if data.get("state") == "lamp_silent":
+                    break
+            time.sleep(0.05)
+        assert "lamp_silent" in states, states
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=10)
+
+
+def test_pid_file_rule():
+    """pid пишем только standalone: не smoke и не --status.
+
+    Живой прогон без --seconds здесь невозможен: рабочий движок автора
+    держит мьютекс `Local\\AmbilightAmbient`, и тестовый экземпляр честно
+    откажется стартовать. Поэтому проверяем само правило.
+    """
+    code = (
+        "import sys; sys.path.insert(0, 'src'); import ambilight as a\n"
+        "print(a.writes_pid(0, None), a.writes_pid(1, None), a.writes_pid(0, 's.json'))\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], cwd=HERE,
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.split() == ["True", "False", "False"]
+
+
+def test_log_rotates_at_one_mb(tmp_path):
+    cfg = write_cfg(tmp_path)
+    log = tmp_path / "engine.log"
+    log.write_bytes(b"x" * (1024 * 1024 + 1))
+    proc = subprocess.run(ENGINE + ["--engine", "--config", str(cfg),
+                                    "--ip", "127.0.0.1", "--seconds", "1",
+                                    "--log", str(log)], timeout=60)
+    assert proc.returncode == 0
+    rotated = tmp_path / "engine.log.1"
+    assert rotated.exists()
+    assert rotated.stat().st_size > 1024 * 1024
+    assert log.stat().st_size < 1024 * 1024
+
+
+def test_error_log_lives_next_to_log(tmp_path):
+    """Под onefile HERE — temp, поэтому лог падений кладём рядом с --log."""
+    code = (
+        "import sys; sys.path.insert(0, 'src'); import ambilight as a\n"
+        "print(a.error_log_for(sys.argv[1]))\n"
+        "print(a.error_log_for(None) == a.ERROR_LOG)\n"
+    )
+    log = tmp_path / "sub" / "engine.log"
+    proc = subprocess.run([sys.executable, "-c", code, str(log)], cwd=HERE,
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    assert lines[0] == str(tmp_path / "sub" / "ambilight-error.log")
+    assert lines[1] == "True"
+
+
 def test_status_uses_paused_over_everything(tmp_path):
-    """paused важнее lamp_silent даже если кадров не было вовсе."""
+    """paused важнее простоя и отказов: пауза — не ошибка лампы."""
     cfg = write_cfg(tmp_path)
     pause = tmp_path / "pause.flag"
     pause.write_text("1", encoding="utf-8")

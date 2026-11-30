@@ -25,6 +25,7 @@ CONFIG = os.path.join(HERE, "config.json")
 PIDFILE = os.path.join(HERE, "ambilight.pid")
 ERROR_LOG = os.path.join(HERE, "ambilight-error.log")
 LOG = None                      # --log: сюда же дублируются сообщения
+LOG_MAX = 1024 * 1024           # ротация: 1 МБ, как в спеке
 TCP_PORT = 55443
 UDP_PORT = 55444
 WARM = 0xFFD6AA
@@ -40,6 +41,24 @@ def jline(obj):
     return (json.dumps(obj, separators=(",", ":")) + "\r\n").encode()
 
 
+def _rotate(path):
+    """Дешёвая ротация: большой файл уезжает в <имя>.1, старая .1 пропадает."""
+    if not path:
+        return
+    try:
+        if os.path.getsize(path) > LOG_MAX:
+            os.replace(path, path + ".1")
+    except OSError:
+        pass
+
+
+def error_log_for(log_path):
+    """Лог падений — рядом с --log: под onefile HERE указывает во temp."""
+    if not log_path:
+        return ERROR_LOG
+    return os.path.join(os.path.dirname(os.path.abspath(log_path)), "ambilight-error.log")
+
+
 def _say(text):
     """Печать, которая не падает без stdout.
 
@@ -53,6 +72,7 @@ def _say(text):
         except Exception:
             pass
     if LOG:
+        _rotate(LOG)
         try:
             with open(LOG, "a", encoding="utf-8") as f:
                 f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text))
@@ -70,6 +90,7 @@ def _log_crash(exc_type, exc, tb):
     """
     paths = [ERROR_LOG] + ([LOG] if LOG and LOG != ERROR_LOG else [])
     for path in paths:
+        _rotate(path)
         try:
             with open(path, "a", encoding="utf-8") as f:
                 f.write("\n=== %s ===\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
@@ -696,12 +717,24 @@ def pause_requested(path):
         return False
 
 
-def compute_state(paused, udp_connected, last_frame_ts, now, silent_after=10.0):
-    """state по контракту: paused важнее всего, дальше молчание лампы."""
+def compute_state(paused, udp_connected, last_ok_send, last_fail, last_attempt,
+                  now, silent_after=10.0, fail_after=3.0):
+    """state по контракту.
+
+    Тишина на статичном экране — не ошибка: движок намеренно перестаёт
+    слать кадры, и это `connected`/`tcp_fallback`. `lamp_silent` — только
+    когда попытки были и не проходят: серия отказов живёт дольше 3 с, или
+    успехов нет 10 с, хотя попытки продолжаются. Брошенная серия отказов
+    (попыток нет 10 с) снова считается простоем, а не мёртвой лампой.
+    """
     if paused:
         return "paused"
-    if last_frame_ts <= 0 or now - last_frame_ts > silent_after:
-        return "lamp_silent"
+    trying = last_attempt > 0 and now - last_attempt <= silent_after
+    if trying:
+        fail_age = (now - last_fail) if last_fail > 0 else 0.0
+        stale_ok = last_ok_send > 0 and now - last_ok_send > silent_after
+        if fail_age > fail_after or (stale_ok and last_attempt > last_ok_send):
+            return "lamp_silent"
     return "connected" if udp_connected else "tcp_fallback"
 
 
@@ -851,8 +884,17 @@ def single_instance():
     return handle
 
 
+def writes_pid(seconds, status):
+    """pid-файл нужен только старому .bat-запуску.
+
+    Не smoke-прогон (`--seconds`) и не режим окна (`--status`): там процессом
+    управляет GUI, и pid-файл остался бы протухшим.
+    """
+    return not seconds and not status
+
+
 def main():
-    global CONFIG, LOG
+    global CONFIG, LOG, ERROR_LOG
 
     # Пути разбираем до load_config: --config задаёт, откуда читать настройки.
     # add_help=False — иначе --help сработает на первом проходе и покажет
@@ -869,6 +911,7 @@ def main():
         CONFIG = pre.config
     if pre.log:
         LOG = pre.log
+        ERROR_LOG = error_log_for(LOG)
 
     cfg = load_config()
     ap.add_argument("--ip", default=cfg["ip"])
@@ -978,6 +1021,9 @@ def main():
             # запуск с --seconds — это проверка, а не рабочий режим:
             # настройки из теста не должны оседать в config.json
             save_config(cfg)
+        if writes_pid(args.seconds, args.status):
+            # pid нужен только старому .bat-запуску: в режиме окна процессом
+            # управляет GUI, и pid-файл остался бы протухшим
             with open(PIDFILE, "w") as f:
                 f.write(str(os.getpid()))
             pid_written = True
@@ -1005,11 +1051,29 @@ def main():
         last_segments = None
         last_seg_send = 0.0
         had_token = False
-        last_frame_ts = time.time()
+        last_ok_send = 0.0
+        last_fail = 0.0
+        last_attempt = 0.0
         error_text = ""
         paused = False
         status_state = None
         status_at = 0.0
+
+        def note_sent(ok):
+            """Итог реальной попытки отправки.
+
+            Тишина без попыток — не ошибка (статичный экран), поэтому
+            `last_attempt`/`last_fail` двигают только настоящие отправки.
+            """
+            nonlocal last_ok_send, last_fail, last_attempt, error_text
+            moment = time.time()
+            last_attempt = moment
+            if ok:
+                last_ok_send = moment
+                last_fail = 0.0
+                error_text = ""
+            elif not last_fail:
+                last_fail = moment
 
         def emit_status(force=False):
             """status.json: сразу при смене состояния и не реже раза в 2 с."""
@@ -1017,11 +1081,12 @@ def main():
             if not args.status:
                 return
             state = compute_state(pause_requested(args.pause_file),
-                                  udp.token is not None, last_frame_ts, time.time())
+                                  udp.token is not None, last_ok_send,
+                                  last_fail, last_attempt, time.time())
             now_wall = time.time()
             if force or state != status_state or now_wall - status_at >= 2.0:
                 write_status(args.status, status_payload(
-                    state, ip, udp.token is not None, last_frame_ts, error_text))
+                    state, ip, udp.token is not None, last_ok_send, error_text))
                 status_state = state
                 status_at = now_wall
 
@@ -1032,7 +1097,7 @@ def main():
             state = "paused" if pause_requested(args.pause_file) else "stopped"
             write_status(args.status, status_payload(
                 state, ip, bool(udp is not None and udp.token),
-                last_frame_ts, error_text))
+                last_ok_send, error_text))
 
         emit_status(force=True)
 
@@ -1059,10 +1124,9 @@ def main():
                             ok = udp.frame(255, 214, 170, 35)
                         else:
                             ok = tcp.cmd("bg_set_scene", ["color", WARM, 35])
-                        if ok:
-                            last_frame_ts = wall
-                            error_text = ""
+                        note_sent(ok)
                     except OSError as e:
+                        note_sent(False)
                         error_text = str(e)
                     last_color = None
                     last_segments = None
@@ -1129,10 +1193,9 @@ def main():
                                         ok = udp.bright(1) and udp.segments([[0, 0, 0] for _ in raw])
                                     else:
                                         ok = tcp.cmd("bg_set_bright", [1, "sudden", 0])
+                                    note_sent(ok)
                                     if ok:
                                         last_color = None
-                                        last_frame_ts = wall
-                                        error_text = ""
                                         dark = True
                             else:
                                 if dark:
@@ -1153,29 +1216,29 @@ def main():
                                     ok = True
                                 elif udp.token:
                                     ok = udp.segments(cols)
+                                    note_sent(ok)
                                 else:
                                     ok = tcp.cmd("set_segment_rgb",
                                                  [(c[0] << 16) | (c[1] << 8) | c[2] for c in cols])
+                                    note_sent(ok)
                                 if changed and ok:
                                     last_segments = [list(c) for c in cols]
                                     last_seg_send = wall
-                                    last_frame_ts = wall
-                                    error_text = ""
                                 if ok and (last_color is None or abs(lvl - last_color) > 5):
                                     if udp.token:
                                         ok = udp.bright(lvl)
+                                        note_sent(ok)
                                     elif wall - tcp_brt >= 3.0:
                                         # яркость отдельным таймером: иначе на TCP
                                         # улетает две команды на один кадр и квота кончается
                                         ok = tcp.cmd("bg_set_bright", [lvl, "sudden", 0])
+                                        note_sent(ok)
                                         if ok:
                                             tcp_brt = wall
                                     else:
                                         ok = False
                                     if ok:
                                         last_color = lvl
-                                        last_frame_ts = wall
-                                        error_text = ""
                         else:
                             c = clamp(smooth[0])
                             if last_color is None or max(abs(x - y) for x, y in zip(c, last_color)) > 2 or \
@@ -1185,12 +1248,12 @@ def main():
                                 else:
                                     ok = tcp.cmd("bg_set_scene", ["color",
                                                                  (c[0] << 16) | (c[1] << 8) | c[2], lvl])
+                                note_sent(ok)
                                 if ok:
                                     last_color = c + [lvl]
-                                    last_frame_ts = wall
-                                    error_text = ""
                     except OSError as e:
                         # лампа/сеть моргнули — кадр пропускаем, но демон живёт
+                        note_sent(False)
                         error_text = str(e)
                     if udp.token is None:
                         tcp_last = wall
