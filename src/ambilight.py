@@ -23,6 +23,8 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG = os.path.join(HERE, "config.json")
 PIDFILE = os.path.join(HERE, "ambilight.pid")
+ERROR_LOG = os.path.join(HERE, "ambilight-error.log")
+LOG = None                      # --log: сюда же дублируются сообщения
 TCP_PORT = 55443
 UDP_PORT = 55444
 WARM = 0xFFD6AA
@@ -38,6 +40,26 @@ def jline(obj):
     return (json.dumps(obj, separators=(",", ":")) + "\r\n").encode()
 
 
+def _say(text):
+    """Печать, которая не падает без stdout.
+
+    В собранном `--windowed` exe `sys.stdout is None`, и обычный print
+    бросает AttributeError — движок умирал бы на первом же сообщении.
+    Если передан `--log`, тот же текст пишется в файл.
+    """
+    if sys.stdout is not None:
+        try:
+            print(text)
+        except Exception:
+            pass
+    if LOG:
+        try:
+            with open(LOG, "a", encoding="utf-8") as f:
+                f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text))
+        except OSError:
+            pass
+
+
 def _log_crash(exc_type, exc, tb):
     """Падение должно оставлять след.
 
@@ -46,12 +68,14 @@ def _log_crash(exc_type, exc, tb):
     traceback должен остаться на экране: иначе падение выглядит как
     штатная остановка.
     """
-    try:
-        with open(os.path.join(HERE, "ambilight-error.log"), "a", encoding="utf-8") as f:
-            f.write("\n=== %s ===\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
-            traceback.print_exception(exc_type, exc, tb, file=f)
-    except OSError:
-        pass
+    paths = [ERROR_LOG] + ([LOG] if LOG and LOG != ERROR_LOG else [])
+    for path in paths:
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("\n=== %s ===\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
+                traceback.print_exception(exc_type, exc, tb, file=f)
+        except OSError:
+            pass
     if sys.stderr is not None:
         try:
             sys.__excepthook__(exc_type, exc, tb)
@@ -643,12 +667,56 @@ def save_config(cfg):
         json.dump(cfg, f, ensure_ascii=False, indent=2)
 
 
+# ---------- состояние для свёрнутого окна ----------
+def write_status(path, payload):
+    """Атомарно переписать status.json.
+
+    Окно читает файл раз в 2 с: частично записанный JSON означал бы
+    «движок упал». Поэтому пишем во временный файл и подменяем.
+    Сбой записи (нет каталога, диск занят) движок не валит.
+    """
+    if not path:
+        return
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def pause_requested(path):
+    """Пауза — это существующий файл-флаг; путь может быть не задан."""
+    if not path:
+        return False
+    try:
+        return os.path.exists(path)
+    except OSError:
+        return False
+
+
+def compute_state(paused, udp_connected, last_frame_ts, now, silent_after=10.0):
+    """state по контракту: paused важнее всего, дальше молчание лампы."""
+    if paused:
+        return "paused"
+    if last_frame_ts <= 0 or now - last_frame_ts > silent_after:
+        return "lamp_silent"
+    return "connected" if udp_connected else "tcp_fallback"
+
+
+def status_payload(state, ip, udp_connected, last_frame_ts, error=""):
+    return {"ts": time.time(), "state": state, "ip": ip,
+            "udp": bool(udp_connected), "last_frame_ts": float(last_frame_ts),
+            "error": error or ""}
+
+
 # ---------- демо ----------
 def demo(ip):
     tcp = Tcp(ip)
     udp = Udp(ip)
     if not udp.token:
-        print("UDP-сессия не открылась.")
+        _say("UDP-сессия не открылась.")
         tcp.close()
         udp.close()
         return 2
@@ -660,13 +728,13 @@ def demo(ip):
             for _ in range(6):
                 udp.frame((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 100)
                 time.sleep(0.12)
-            print(f"  {name} 1 сек")
-        print("  зоны: слева красный, справа синий (3 с)")
+            _say(f"  {name} 1 сек")
+        _say("  зоны: слева красный, справа синий (3 с)")
         for _ in range(10):
             udp.sides((255, 0, 0), (0, 0, 255))
             udp.bright(90)
             time.sleep(0.12)
-        print("  возвращаю тёплый")
+        _say("  возвращаю тёплый")
         return 0
     finally:
         # после работы с зонами TCP-команды лампа игнорирует,
@@ -683,7 +751,7 @@ def demo(ip):
             fresh.cmd("bg_set_scene", ["color", WARM, 35])
             fresh.close()
         except Exception as e:
-            print("  восстановление по TCP не удалось:", e)
+            _say("  восстановление по TCP не удалось: %s" % e)
         udp.close()
         tcp.close()
 
@@ -697,7 +765,7 @@ def test_black(ip):
         tcp.cmd("bg_set_bright", [90, "sudden", 0])
         for name, black in (("почти чёрный (1,1,1)", (1, 1, 1)),
                             ("чистый чёрный (0,0,0)", (0, 0, 0))):
-            print(f"\n>>> слева {name}, в центре красный, справа синий — 5 секунд")
+            _say(f"\n>>> слева {name}, в центре красный, справа синий — 5 секунд")
             for _ in range(50):
                 udp.segments([black, (255, 0, 0), (0, 0, 255)])
                 time.sleep(0.1)
@@ -721,7 +789,7 @@ def test_zones(ip):
     try:
         tcp.cmd("bg_set_power", ["on", "sudden", 0])
         tcp.cmd("bg_set_bright", [90, "sudden", 0])
-        print("левая — красная, средняя — зелёная, правая — синяя. 6 секунд.")
+        _say("левая — красная, средняя — зелёная, правая — синяя. 6 секунд.")
         for _ in range(60):
             udp.segments([(255, 0, 0), (0, 255, 0), (0, 0, 255)])
             time.sleep(0.1)
@@ -746,12 +814,12 @@ def segment_sweep(ip):
         tcp.cmd("bg_set_bright", [100, "sudden", 0])
         time.sleep(0.5)
         for n in (2, 3, 4, 6, 8, 12):
-            print(f"\n>>> {n} сегментов: {n} цветов по всей длине, 4 секунды")
+            _say(f"\n>>> {n} сегментов: {n} цветов по всей длине, 4 секунды")
             for _ in range(3):
                 tcp.cmd("set_segment_rgb", _rainbow(n))
                 time.sleep(0.15)
             time.sleep(4)
-        print("\nвсё, возвращаю тёплый")
+        _say("\nвсё, возвращаю тёплый")
         return 0
     finally:
         time.sleep(0.3)
@@ -784,8 +852,25 @@ def single_instance():
 
 
 def main():
+    global CONFIG, LOG
+
+    # Пути разбираем до load_config: --config задаёт, откуда читать настройки.
+    # add_help=False — иначе --help сработает на первом проходе и покажет
+    # только половину флагов; полноценный -h добавляем после второго набора.
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("--engine", action="store_true",
+                    help="скрытый режим, в котором движок запускает окно")
+    ap.add_argument("--config", help="путь к config.json (по умолчанию рядом со скриптом)")
+    ap.add_argument("--log", help="путь к файлу лога")
+    ap.add_argument("--status", help="путь к status.json для окна")
+    ap.add_argument("--pause-file", dest="pause_file", help="файл-флаг паузы")
+    pre, _ = ap.parse_known_args()
+    if pre.config:
+        CONFIG = pre.config
+    if pre.log:
+        LOG = pre.log
+
     cfg = load_config()
-    ap = argparse.ArgumentParser()
     ap.add_argument("--ip", default=cfg["ip"])
     ap.add_argument("--fps", type=float, default=cfg["fps"])
     ap.add_argument("--mode", choices=["top", "average", "edge"], default=cfg["mode"])
@@ -803,6 +888,7 @@ def main():
     ap.add_argument("--test-black", action="store_true")
     ap.add_argument("--demo", action="store_true")
     ap.add_argument("--probe", action="store_true")
+    ap.add_argument("-h", "--help", action="help", help="показать эту справку и выйти")
     args = ap.parse_args()
 
     ip = args.ip
@@ -811,16 +897,16 @@ def main():
         with mss.MSS() as sct:
             cols, lums = grab_zones(sct, sct.monitors[1], args.mode, args.top, args.zones)
         area = f"верхние {args.top*100:.0f} %" if args.mode == "top" else args.mode
-        print(f"площадь: {area}, зон: {len(cols)}")
+        _say(f"площадь: {area}, зон: {len(cols)}")
         for i, (c, l) in enumerate(zip(cols, lums), 1):
-            print(f"  зона {i}: R={c[0]:.0f} G={c[1]:.0f} B={c[2]:.0f} · яркость {l:.0f}/255")
-        print("лампа не тронута.")
+            _say(f"  зона {i}: R={c[0]:.0f} G={c[1]:.0f} B={c[2]:.0f} · яркость {l:.0f}/255")
+        _say("лампа не тронута.")
         return 0
 
-    print(f"лампа: {ip}")
+    _say(f"лампа: {ip}")
     if args.off:
         shutdown_off(ip, both=cfg.get("shutdown", "all") == "all")
-        print("лампа выключена")
+        _say("лампа выключена")
         return 0
 
     if args.test_black:
@@ -830,8 +916,8 @@ def main():
         return test_zones(ip)
 
     if args.segments:
-        print("Смотрите на заднюю подсветку и запоминайте, на каком шаге")
-        print("видно именно N разных цветов по длине планки.")
+        _say("Смотрите на заднюю подсветку и запоминайте, на каком шаге")
+        _say("видно именно N разных цветов по длине планки.")
         return segment_sweep(ip)
 
     if args.test_shutdown:
@@ -844,12 +930,12 @@ def main():
         hwnd = start_shutdown_watcher(
             lambda: shutdown_off(ip, udp=udp, tcp=tcp, both=cfg.get("shutdown", "all") == "all"))
         time.sleep(0.3)
-        print(f"окно-наблюдатель: {hwnd}")
-        print("имитирую выключение компьютера...")
+        _say(f"окно-наблюдатель: {hwnd}")
+        _say("имитирую выключение компьютера...")
         ok = ctypes.windll.user32.PostMessageW(hwnd, 0x0011, 0, 0)
-        print("PostMessage:", ok)
+        _say(f"PostMessage: {ok}")
         time.sleep(3)
-        print("если подсветка погасла — при выключении ПК сработает так же")
+        _say("если подсветка погасла — при выключении ПК сработает так же")
         udp.close()
         tcp.close()
         return 0
@@ -863,21 +949,25 @@ def main():
         if args.restore:
             if tcp.cmd("bg_set_scene", ["color", WARM, 35]):
                 time.sleep(0.2)
-                print("вернул тёплый белый")
+                _say("вернул тёплый белый")
                 return 0
-            print("лампа не ответила — тёплый белый не вернул")
+            _say("лампа не ответила — тёплый белый не вернул")
             return 1
 
-        mutex = single_instance()
-        if mutex is None:
-            print("уже запущено в другом экземпляре — выхожу")
-            return 0
+        mutex = None
+        if not args.seconds:
+            # smoke-запуск (--seconds) не занимает мьютекс и не пишет pid:
+            # иначе он упирается в рабочий экземпляр и затирает его pid-файл
+            mutex = single_instance()
+            if mutex is None:
+                _say("уже запущено в другом экземпляре — выхожу")
+                return 0
 
         udp = Udp(ip)
         if udp.token:
-            print("канал: UDP-поток (как в Chroma), без квоты")
+            _say("канал: UDP-поток (как в Chroma), без квоты")
         else:
-            print("UDP не открылся — останется TCP, кадр в 1.5 секунды")
+            _say("UDP не открылся — останется TCP, кадр в 1.5 секунды")
 
         # ip из командной строки — только на этот запуск: однажды прогнанный
         # тест с --ip иначе навсегда перепишет адрес лампы в config.json
@@ -888,9 +978,9 @@ def main():
             # запуск с --seconds — это проверка, а не рабочий режим:
             # настройки из теста не должны оседать в config.json
             save_config(cfg)
-        with open(PIDFILE, "w") as f:
-            f.write(str(os.getpid()))
-        pid_written = True
+            with open(PIDFILE, "w") as f:
+                f.write(str(os.getpid()))
+            pid_written = True
 
         tcp.cmd("bg_set_power", ["on", "smooth", 300])
         start_shutdown_watcher(
@@ -898,8 +988,8 @@ def main():
 
         area = (f"верхние {args.top*100:.0f} % экрана" if args.mode == "top"
                 else "весь экран" if args.mode == "average" else "края экрана")
-        print(f"зона: {area} · зон: {args.zones} · {args.fps:g} кадров/с")
-        print("Ctrl+C — стоп.")
+        _say(f"зона: {area} · зон: {args.zones} · {args.fps:g} кадров/с")
+        _say("Ctrl+C — стоп.")
 
         stop_flag = os.path.join(HERE, "stop.flag")
         started = time.time()
@@ -915,6 +1005,36 @@ def main():
         last_segments = None
         last_seg_send = 0.0
         had_token = False
+        last_frame_ts = time.time()
+        error_text = ""
+        paused = False
+        status_state = None
+        status_at = 0.0
+
+        def emit_status(force=False):
+            """status.json: сразу при смене состояния и не реже раза в 2 с."""
+            nonlocal status_state, status_at
+            if not args.status:
+                return
+            state = compute_state(pause_requested(args.pause_file),
+                                  udp.token is not None, last_frame_ts, time.time())
+            now_wall = time.time()
+            if force or state != status_state or now_wall - status_at >= 2.0:
+                write_status(args.status, status_payload(
+                    state, ip, udp.token is not None, last_frame_ts, error_text))
+                status_state = state
+                status_at = now_wall
+
+        def finish_status():
+            """Чистый выход — stopped; пауза важнее и в последней записи."""
+            if not args.status:
+                return
+            state = "paused" if pause_requested(args.pause_file) else "stopped"
+            write_status(args.status, status_payload(
+                state, ip, bool(udp is not None and udp.token),
+                last_frame_ts, error_text))
+
+        emit_status(force=True)
 
         with mss.MSS() as sct:
             monitor = sct.monitors[1]
@@ -929,6 +1049,32 @@ def main():
                 lums = [float(x) for x in got[1]]
                 now = time.perf_counter()
                 wall = time.time()
+
+                # пауза: захват и темп остаются (дешёвые), но цвет не шлём.
+                # На входе — один раз тёплый, чтобы крутилка на лампе ожила.
+                paused_now = pause_requested(args.pause_file)
+                if paused_now and not paused:
+                    try:
+                        if udp.token:
+                            ok = udp.frame(255, 214, 170, 35)
+                        else:
+                            ok = tcp.cmd("bg_set_scene", ["color", WARM, 35])
+                        if ok:
+                            last_frame_ts = wall
+                            error_text = ""
+                    except OSError as e:
+                        error_text = str(e)
+                    last_color = None
+                    last_segments = None
+                    dark = False
+                elif paused and not paused_now:
+                    # вышли из паузы: лампа не знает прежнего состояния —
+                    # сбрасываем кэш, чтобы первый кадр ушёл целиком
+                    last_color = None
+                    last_segments = None
+                    dark = False
+                paused = paused_now
+
                 dt = (now - prev_t) if prev_t else frame_delay
                 prev_t = now
                 a = 1.0 - math.exp(-dt * 1000.0 / max(20.0, args.smooth_ms))
@@ -967,7 +1113,7 @@ def main():
 
                 # по TCP квота ~60 команд в минуту, поэтому резерв — кадр в 1.5 с
                 can_send = udp.token is not None or (wall - tcp_last >= 1.5)
-                if can_send:
+                if can_send and not paused:
                     try:
                         lvl = max(1, max(cfg["min_bright"],
                                           int(args.bright * (0.2 + 0.8 * max(smooth_lum) / 255.0))))
@@ -985,6 +1131,8 @@ def main():
                                         ok = tcp.cmd("bg_set_bright", [1, "sudden", 0])
                                     if ok:
                                         last_color = None
+                                        last_frame_ts = wall
+                                        error_text = ""
                                         dark = True
                             else:
                                 if dark:
@@ -1011,6 +1159,8 @@ def main():
                                 if changed and ok:
                                     last_segments = [list(c) for c in cols]
                                     last_seg_send = wall
+                                    last_frame_ts = wall
+                                    error_text = ""
                                 if ok and (last_color is None or abs(lvl - last_color) > 5):
                                     if udp.token:
                                         ok = udp.bright(lvl)
@@ -1024,6 +1174,8 @@ def main():
                                         ok = False
                                     if ok:
                                         last_color = lvl
+                                        last_frame_ts = wall
+                                        error_text = ""
                         else:
                             c = clamp(smooth[0])
                             if last_color is None or max(abs(x - y) for x, y in zip(c, last_color)) > 2 or \
@@ -1035,11 +1187,15 @@ def main():
                                                                  (c[0] << 16) | (c[1] << 8) | c[2], lvl])
                                 if ok:
                                     last_color = c + [lvl]
-                    except OSError:
+                                    last_frame_ts = wall
+                                    error_text = ""
+                    except OSError as e:
                         # лампа/сеть моргнули — кадр пропускаем, но демон живёт
-                        pass
+                        error_text = str(e)
                     if udp.token is None:
                         tcp_last = wall
+
+                emit_status()
 
                 next_tick += frame_delay
                 delay = next_tick - time.perf_counter()
@@ -1047,8 +1203,10 @@ def main():
                     time.sleep(delay)
                 else:
                     next_tick = time.perf_counter()
+        finish_status()
     except KeyboardInterrupt:
-        print("\nостановлено")
+        _say("\nостановлено")
+        finish_status()
     finally:
         if not _shutting_down:
             try:
