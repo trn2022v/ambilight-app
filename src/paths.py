@@ -66,15 +66,18 @@ def load_config() -> dict:
     return cfg
 
 
-def save_config(cfg: dict) -> None:
+def save_config(cfg: dict, path: Path | None = None) -> None:
     """Записать настройки атомарно, создав папку при необходимости.
 
     Данные пишутся во временный файл рядом с целевым, сбрасываются на диск
     (``fsync``) и только потом подменяют ``config.json`` через ``os.replace``.
     Прерванная запись не может оставить пустой или обрезанный конфиг: старый
     файл цел, временный — удаляется.
+
+    ``path`` нужен окну с явно заданным конфигом (тесты, перенос настроек);
+    без него пишется обычный ``app_config_path()``.
     """
-    path = app_config_path()
+    path = Path(path) if path is not None else app_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:

@@ -6,7 +6,7 @@ import i18n
 KEYS = {
     "app_title", "lamp_line",
     "status_connected", "status_tcp", "status_silent", "status_paused",
-    "status_stopped", "status_crashed",
+    "status_stopped", "status_crashed", "status_starting",
     "find", "zones", "zones_1", "zones_3", "zones_custom", "zones_note",
     "brightness", "saturation", "strip", "advanced",
     "mode", "fps", "min_bright", "shutdown",
