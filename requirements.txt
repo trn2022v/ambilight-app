@@ -1,4 +1,4 @@
-mss
-numpy
-pystray
-Pillow
+mss==10.2.0
+numpy==2.4.6
+pystray==0.19.5
+Pillow==13.0.0
