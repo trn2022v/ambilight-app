@@ -29,8 +29,8 @@ TCP-резерв — 1 кадр в 1,5 секунды: цвет остаётся
 - интерфейс RU/EN по языку системы;
 - при первом запуске подхватывает настройки старой скриптовой установки.
 
-<!-- Скриншот окна: положить файл docs/screenshot.png и раскомментировать строку ниже. -->
-<!-- ![Окно Ambilight](docs/screenshot.png) -->
+<!-- Скриншот окна -->
+![Окно Ambilight](docs/screenshot.png)
 
 ### Быстрый старт
 
@@ -162,8 +162,8 @@ exit), autostart at login without administrator rights, RU/EN UI chosen by the
 system language, and import of settings from the old script-based install on
 first run.
 
-<!-- Screenshot: drop docs/screenshot.png and uncomment the line below. -->
-<!-- ![Ambilight window](docs/screenshot.png) -->
+<!-- Screenshot -->
+![Ambilight window](docs/screenshot.png)
 
 ### Quick start
 
