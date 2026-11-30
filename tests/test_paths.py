@@ -1,3 +1,5 @@
+import pytest
+
 import paths
 
 
@@ -51,6 +53,23 @@ def test_import_legacy_skips_broken_file(tmp_path):
 
 def test_import_legacy_returns_none_when_nothing_exists(tmp_path):
     assert paths.import_legacy([tmp_path / "a.json"]) is None
+
+
+def test_failed_save_keeps_previous_config(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    paths.save_config({"ip": "192.168.1.10", "zones": 2})
+
+    def boom(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(paths.os, "replace", boom)
+    with pytest.raises(OSError):
+        paths.save_config({"ip": "10.0.0.1", "zones": 4})
+
+    cfg = paths.load_config()
+    assert cfg["ip"] == "192.168.1.10"
+    assert cfg["zones"] == 2
+    assert [p.name for p in paths.app_config_path().parent.iterdir()] == ["config.json"]
 
 
 def test_local_dir_uses_localappdata(tmp_path, monkeypatch):

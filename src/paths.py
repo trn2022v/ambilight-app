@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
 
 APP_NAME = "Ambilight"
@@ -66,11 +67,28 @@ def load_config() -> dict:
 
 
 def save_config(cfg: dict) -> None:
-    """Записать настройки, создав папку при необходимости."""
+    """Записать настройки атомарно, создав папку при необходимости.
+
+    Данные пишутся во временный файл рядом с целевым, сбрасываются на диск
+    (``fsync``) и только потом подменяют ``config.json`` через ``os.replace``.
+    Прерванная запись не может оставить пустой или обрезанный конфиг: старый
+    файл цел, временный — удаляется.
+    """
     path = app_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def import_legacy(paths_: list[Path]) -> dict | None:
