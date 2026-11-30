@@ -927,10 +927,9 @@ class AmbilightApp:
         zones = self._int_value(self.zones_var, self.settings.zones)
         note_settings = Settings.from_dict(
             {**self.settings.to_dict(), "zones": zones})
-        key = note_settings.zones_label()
-        # Для 1–3 текст уже стоит в самой радиокнопке — второй раз не пишем;
-        # заметка нужна только для импортированного «своего» числа зон.
-        self.zone_note_var.set(i18n.tr(key) if key == "zones_custom" else "")
+        # Подпись следует за выбором: с 1 зоной крутилка свободна, с 2+
+        # (включая своё число 2–4) она работает только на статичном экране.
+        self.zone_note_var.set(i18n.tr(note_settings.zones_label()))
         if self._zone_labels:
             self._paint_zone_radios()
 

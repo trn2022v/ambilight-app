@@ -95,7 +95,7 @@ def test_window_builds_with_imported_zones_2(tmp_path, monkeypatch):
     app.build()
     try:
         assert app.zones_var.get() == 2          # значение не приведено к 1/3
-        assert app.zone_note_var.get() == ""
+        assert app.zone_note_var.get() == i18n.tr("dial_static")
     finally:
         app.destroy()
 
@@ -114,7 +114,7 @@ def test_imported_zones_4_stay_visible(tmp_path):
     instance = make_app(tmp_path, {"ip": "192.168.1.10", "zones": 4})
     try:
         assert instance.zones_var.get() == 4
-        assert instance.zone_note_var.get() == i18n.tr("zones_custom")
+        assert instance.zone_note_var.get() == i18n.tr("dial_static")
     finally:
         instance.destroy()
 
@@ -124,34 +124,30 @@ def test_zone_change_updates_note_and_saves_clamped_config(tmp_path):
     try:
         instance.zones_var.set(1)
         instance._flush_save()
-        assert instance.zone_note_var.get() == ""
+        assert instance.zone_note_var.get() == i18n.tr("dial_works")
         assert read_config(tmp_path)["zones"] == 1
 
         instance.zones_var.set(3)
         instance._flush_save()
-        assert instance.zone_note_var.get() == ""
+        assert instance.zone_note_var.get() == i18n.tr("dial_static")
 
         instance.zones_var.set(120)       # за пределами спинбокса
         instance._flush_save()
         assert read_config(tmp_path)["zones"] == 4
-        assert instance.zone_note_var.get() == i18n.tr("zones_custom")
+        assert instance.zone_note_var.get() == i18n.tr("dial_static")
     finally:
         instance.destroy()
 
 
-def test_zone_note_only_appears_for_custom_zone_counts(tmp_path):
-    """1 и 3 уже написаны в радиокнопке — дублировать подпись не нужно."""
+def test_zone_note_follows_the_dial_warning(tmp_path):
+    """Подпись под зонами честно говорит, свободна ли крутилка."""
     instance = make_app(tmp_path, {"ip": "192.168.1.10", "zones": 1})
     try:
-        assert instance.zone_note_var.get() == ""
+        assert instance.zone_note_var.get() == i18n.tr("dial_works")
 
-        for zones in (1, 2, 3):
+        for zones in (2, 3, 4):
             instance.zones_var.set(zones)
-            assert instance.zone_note_var.get() == ""
-
-        for zones in (4,):
-            instance.zones_var.set(zones)
-            assert instance.zone_note_var.get() == i18n.tr("zones_custom")
+            assert instance.zone_note_var.get() == i18n.tr("dial_static")
     finally:
         instance.destroy()
 
@@ -712,7 +708,7 @@ def test_zone_2_has_its_own_radio_and_is_not_rounded(tmp_path):
         instance._flush_save()
         assert instance.zones_var.get() == 2
         assert read_config(tmp_path)["zones"] == 2
-        assert instance.zone_note_var.get() == ""
+        assert instance.zone_note_var.get() == i18n.tr("dial_static")
     finally:
         instance.destroy()
 
@@ -745,6 +741,7 @@ def test_language_switch_rerenders_and_keeps_unsaved_values(tmp_path):
         assert instance.light_title_label.cget("text") == "Light"
         assert instance.top_scale.label_widget.cget("text") == "Screen strip, %"
         assert instance.zone_radio_2.cget("text") == "2 zones"
+        assert instance.zone_note_var.get() == "The dial works on static screens only"
         assert "Lamp: 192.168.1.10" in instance.lamp_var.get()
         assert "Connected over UDP" in instance.status_var.get()
         assert read_config(tmp_path)["language"] == "en"

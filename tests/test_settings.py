@@ -161,11 +161,11 @@ def test_clamp_returns_new_object_and_leaves_original_alone():
     assert (s.zones, s.bright) == (9, 200)
 
 
-def test_zones_label_returns_i18n_key():
-    assert settings.Settings(zones=1).zones_label() == "zones_1"
-    assert settings.Settings(zones=2).zones_label() == "zones_2"
-    assert settings.Settings(zones=3).zones_label() == "zones_3"
-    assert settings.Settings(zones=4).zones_label() == "zones_custom"
+def test_zones_label_returns_dial_warning_key():
+    assert settings.Settings(zones=1).zones_label() == "dial_works"
+    assert settings.Settings(zones=2).zones_label() == "dial_static"
+    assert settings.Settings(zones=3).zones_label() == "dial_static"
+    assert settings.Settings(zones=4).zones_label() == "dial_static"
 
 
 def test_roundtrip_keeps_unknown_keys_out():
