@@ -1,4 +1,4 @@
-# Ambilight
+﻿# Ambilight
 
 Подсветка Yeelight Screen Light Bar Pro цветами того, что происходит на экране.
 Один `.exe`, без установки, без Python, без аккаунта и облака.
@@ -105,12 +105,12 @@ Get-FileHash .\Ambilight.exe -Algorithm SHA256
 Нужны Windows и Python 3.11 (x64).
 
 ```powershell
-git clone https://github.com/valentin-tuyrin/ambilight-app.git ambilight-app
+git clone https://github.com/trn2022v/ambilight-app.git ambilight-app
 cd ambilight-app
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-Если репозиторий живёт в другом аккаунте, замените `valentin-tuyrin` на его
+Если репозиторий живёт в другом аккаунте, замените `trn2022v` на его
 имя — или скачайте ZIP с исходниками со страницы Releases и распакуйте его.
 
 `build.ps1` создаст окружение `build-venv`, поставит зафиксированные версии из
@@ -228,12 +228,12 @@ logs and status in `%LOCALAPPDATA%\Ambilight\`.
 Windows and Python 3.11 (x64):
 
 ```powershell
-git clone https://github.com/valentin-tuyrin/ambilight-app.git ambilight-app
+git clone https://github.com/trn2022v/ambilight-app.git ambilight-app
 cd ambilight-app
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-If the repository lives under a different account, replace `valentin-tuyrin`
+If the repository lives under a different account, replace `trn2022v`
 with its name, or download the source ZIP from the Releases page.
 
 `build.ps1` creates `build-venv`, installs the pinned `requirements.txt` and
