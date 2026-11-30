@@ -113,6 +113,12 @@ class LoopbackLamp:
                 except ValueError:
                     continue
                 self.received_tcp.append((time.monotonic(), obj))
+                try:
+                    conn.sendall((json.dumps(
+                        {"id": obj.get("id"), "result": ["ok"]})
+                        + "\r\n").encode())
+                except OSError:
+                    break
 
     def front_commands(self):
         return [(ts, obj) for ts, obj in list(self.received_tcp)
@@ -366,3 +372,166 @@ def test_front_light_survives_a_failed_send():
     assert front.tick(now=12.0) == "set_ct_abx"
     assert sender.sent == [("set_bright", [40, "smooth", 200]),
                            ("set_ct_abx", [3000, "smooth", 200])]
+
+class ScriptedLamp:
+    """Loopback TCP-лампа: отвечает заготовками и умеет рвать соединение."""
+
+    def __init__(self, *replies, close_after=None):
+        self.script = list(replies)
+        self.close_after = close_after
+        self.connections = 0
+        self.received = []
+        self.stop_event = threading.Event()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(4)
+        self.sock.settimeout(0.1)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self._accept_loop, daemon=True).start()
+
+    def _accept_loop(self):
+        while not self.stop_event.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.connections += 1
+            threading.Thread(target=self._serve, args=(conn,),
+                             daemon=True).start()
+
+    def _serve(self, conn):
+        conn.settimeout(1.0)
+        buf = b""
+        served = 0
+        while not self.stop_event.is_set():
+            try:
+                chunk = conn.recv(4096)
+            except (socket.timeout, OSError):
+                break
+            if not chunk:
+                break
+            buf += chunk
+            while b"\r\n" in buf:
+                line, buf = buf.split(b"\r\n", 1)
+                try:
+                    obj = json.loads(line.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                self.received.append(obj)
+                reply = (self.script.pop(0) if self.script
+                         else {"id": obj.get("id"), "result": ["ok"]})
+                if "id" not in reply:
+                    reply["id"] = obj.get("id")
+                try:
+                    conn.sendall((json.dumps(reply) + "\r\n").encode())
+                except OSError:
+                    break
+                served += 1
+                if self.close_after is not None and served >= self.close_after:
+                    conn.close()
+                    return
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    def close(self):
+        self.stop_event.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def _wait(predicate, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+def test_front_tcp_reconnects_once_when_the_server_closes(tmp_path):
+    import ambilight
+
+    lamp = ScriptedLamp(close_after=1)
+    client = ambilight.FrontTcp("127.0.0.1", port=lamp.port)
+    try:
+        assert client.send("set_bright", [35, "smooth", 200]) is True
+        assert _wait(lambda: lamp.connections == 1)
+        time.sleep(0.15)             # сервер уже закрыл первое соединение
+
+        assert client.send("set_ct_abx", [3200, "smooth", 200]) is True
+        assert lamp.connections == 2  # ровно один реконнект
+        assert [obj["method"] for obj in lamp.received] == [
+            "set_bright", "set_ct_abx"]
+    finally:
+        client.close()
+        lamp.close()
+
+
+def test_front_tcp_reuses_one_connection(tmp_path):
+    import ambilight
+
+    lamp = ScriptedLamp()
+    client = ambilight.FrontTcp("127.0.0.1", port=lamp.port)
+    try:
+        assert client.send("set_bright", [35, "smooth", 200]) is True
+        assert client.send("set_ct_abx", [3200, "smooth", 200]) is True
+        assert lamp.connections == 1
+    finally:
+        client.close()
+        lamp.close()
+
+
+def test_error_reply_is_not_marked_as_applied(tmp_path):
+    import ambilight
+
+    lamp = ScriptedLamp({"error": {"code": -1, "message": "no"}})
+    client = ambilight.FrontTcp("127.0.0.1", port=lamp.port)
+    path = tmp_path / "front.json"
+    path.write_text('{"bright": 50, "ct": 3000}', encoding="utf-8")
+    front = ambilight.FrontLight(path, 40, 4000, send=client.send)
+    try:
+        front.poll(now=10.0)
+        assert front.tick(now=10.1) is None
+        assert front.sent_bright is None       # ошибка не считается применением
+        assert front.tick(now=11.2) == "set_bright"
+        assert front.sent_bright == 50
+        assert lamp.connections == 1           # соединение не пересоздавали
+    finally:
+        client.close()
+        lamp.close()
+
+def test_front_tcp_ignores_props_notifications(tmp_path):
+    import ambilight
+
+    lamp = ScriptedLamp({"method": "props", "params": {"bright": 35}})
+    client = ambilight.FrontTcp("127.0.0.1", port=lamp.port)
+    try:
+        assert client.send("set_bright", [35, "smooth", 200]) is True
+        assert lamp.connections == 1
+    finally:
+        client.close()
+        lamp.close()
+
+
+def test_front_tcp_releases_the_socket_when_idle(tmp_path):
+    import ambilight
+
+    lamp = ScriptedLamp()
+    client = ambilight.FrontTcp("127.0.0.1", port=lamp.port, idle_close=0.1)
+    try:
+        assert client.send("set_bright", [35, "smooth", 200]) is True
+        time.sleep(0.15)
+        client.idle()
+        assert client.sock is None          # слот отпущен
+        assert client.send("set_ct_abx", [3200, "smooth", 200]) is True
+        assert lamp.connections == 2        # новое соединение после паузы
+    finally:
+        client.close()
+        lamp.close()

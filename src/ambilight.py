@@ -714,6 +714,103 @@ def read_front(path):
     return bright, ct
 
 
+class FrontTcp:
+    """Одно долгоживущее TCP-соединение для команд переднего света.
+
+    Лампа лимитирует не команды, а новые TCP-соединения: после пары свежих
+    коннектов она перестаёт отвечать на TCP совсем. Поэтому здесь одно
+    соединение, которое живёт до первой ошибки. Каждая команда читает ответ
+    до ``}`` — это и есть проверка живости: запись в полузакрытый сокет
+    ошибки не даёт. При сбое/таймауте сокет закрывается, делается ровно один
+    повтор с новым соединением; дальше — молча ``False``.
+
+    Класс намеренно отдельный от ``Tcp``: цветовой путь и его fallback
+    остаются как были.
+    """
+
+    def __init__(self, ip, port=None, timeout=1.0, idle_close=2.0):
+        self.ip = ip
+        self.port = TCP_PORT if port is None else int(port)
+        self.timeout = timeout
+        self.idle_close = idle_close
+        self.sock = None
+        self.mid = 0
+        self.buf = b""
+        self.last_used = 0.0
+
+    def _connect(self):
+        self.sock = socket.create_connection((self.ip, self.port),
+                                             timeout=self.timeout)
+        self.sock.settimeout(self.timeout)
+        self.buf = b""
+
+    def _read_reply(self, mid):
+        """Читать до ответа с нашим ``id``; props-уведомления пропускать."""
+        while True:
+            while b"\r\n" not in self.buf:
+                chunk = self.sock.recv(4096)
+                if not chunk:
+                    return b""
+                self.buf += chunk
+            line, self.buf = self.buf.split(b"\r\n", 1)
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and obj.get("id") == mid:
+                return line
+
+    def send(self, method, params):
+        """Отправить команду; ``False`` — лампа не приняла/не ответила."""
+        for attempt in (0, 1):
+            if self.sock is None:
+                try:
+                    self._connect()
+                except OSError:
+                    return False
+            self.mid += 1
+            payload = jline({"id": self.mid, "method": method,
+                             "params": params})
+            try:
+                self.sock.sendall(payload)
+                reply = self._read_reply(self.mid)
+                if not reply:
+                    raise OSError("empty reply")
+            except OSError:
+                self.close()
+                if attempt:
+                    return False
+                continue
+            self.last_used = time.monotonic()
+            return b'"error"' not in reply
+        return False
+
+    def idle(self):
+        """Отпустить TCP-слот, если команд не было пару секунд.
+
+        У лампы ровно одно TCP-соединение: пока наш сокет открыт, ни окно,
+        ни ручной ``get_prop`` не смогут подключиться. Между пачками команд
+        (яркость + температура) соединение живёт, после паузы закрывается.
+        Следующая команда снова откроет его — после корректного чтения
+        ответа лампа принимает новое соединение.
+        """
+        if self.sock is not None and self.last_used:
+            if time.monotonic() - self.last_used >= self.idle_close:
+                self.close()
+
+    def close(self):
+        sock = self.sock
+        self.sock = None
+        self.buf = b""
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
 class FrontLight:
     """Яркость и температура основного света — по файлу от окна.
 
@@ -1153,10 +1250,11 @@ def main():
     udp = None
     last_ok_send = 0.0
     error_text = ""
+    front_tcp = FrontTcp(ip)
     front = FrontLight(
         args.front_file or str(paths.front_file_path(args.status or CONFIG)),
         cfg.get("front_bright", 60), cfg.get("front_ct", 4000),
-        send=lambda method, params: _fire(ip, method, params))
+        send=front_tcp.send)
 
     def finish_status():
         """Чистый выход — stopped; пауза важнее и в последней записи."""
@@ -1212,8 +1310,15 @@ def main():
             pid_written = True
 
         tcp.cmd("bg_set_power", ["on", "smooth", 300])
-        start_shutdown_watcher(
-            lambda: shutdown_off(ip, udp=udp, tcp=tcp, both=cfg.get("shutdown", "all") == "all"))
+        # У лампы ровно один TCP-слот. Цвету он сейчас не нужен (цвет идёт
+        # по UDP), поэтому отпускаем его передним светом; fallback откроет
+        # соединение заново по требованию.
+        tcp.close()
+        def on_shutdown():
+            front_tcp.close()      # освободить TCP-слот для shutdown_off
+            shutdown_off(ip, udp=udp, tcp=tcp,
+                         both=cfg.get("shutdown", "all") == "all")
+        start_shutdown_watcher(on_shutdown)
 
         area = (f"верхние {args.top*100:.0f} % экрана" if args.mode == "top"
                 else "весь экран" if args.mode == "average" else "края экрана")
@@ -1365,10 +1470,15 @@ def main():
                 elif wall - udp.last_keepalive > 9.0:
                     udp.keepalive()
 
-                # передний свет: файл окна, TCP. Ошибки внутри FrontLight,
-                # цветовой цикл о них не знает; UDP-сессия не участвует.
+                # передний свет: одно TCP-соединение на пачку команд,
+                # ошибки внутри FrontLight/FrontTcp. UDP-сессия не участвует.
                 front.poll(now)
-                front.tick(now)
+                if udp.token is not None:
+                    front.tick(now)
+                    front_tcp.idle()
+                else:
+                    # TCP-слот нужен цветовому fallback — отдаём его.
+                    front_tcp.close()
 
                 # по TCP квота ~60 команд в минуту, поэтому резерв — кадр в 1.5 с
                 can_send = udp.token is not None or (wall - tcp_last >= 1.5)
@@ -1482,6 +1592,7 @@ def main():
             udp.close()
         except Exception:
             pass
+        front_tcp.close()
         tcp.close()
         if pid_written and os.path.exists(PIDFILE):
             os.remove(PIDFILE)
