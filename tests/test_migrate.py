@@ -78,6 +78,9 @@ def test_imported_config_keeps_legacy_values(tmp_path):
     assert cfg["zones"] == 2
     assert cfg["shutdown"] == "all"
     assert cfg["fps"] == paths.DEFAULT_CONFIG["fps"]     # остальное — умолчания
+    # Новые ключи 1.1.0 не теряются при переносе старого конфига.
+    assert cfg["front_bright"] == paths.DEFAULT_CONFIG["front_bright"] == 60
+    assert cfg["front_ct"] == paths.DEFAULT_CONFIG["front_ct"] == 4000
 
 
 def test_legacy_config_prefers_exe_dir(tmp_path, env):

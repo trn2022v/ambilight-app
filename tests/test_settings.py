@@ -120,6 +120,33 @@ def test_clamp_keeps_zones_2_and_4():
     assert settings.Settings.from_dict({"zones": 4}).clamp().zones == 4
 
 
+def test_front_light_defaults_and_roundtrip():
+    s = settings.Settings()
+    assert (s.front_bright, s.front_ct) == (60, 4000)
+    assert s.to_dict()["front_bright"] == paths.DEFAULT_CONFIG["front_bright"]
+    assert s.to_dict()["front_ct"] == paths.DEFAULT_CONFIG["front_ct"]
+
+    loaded = settings.Settings.from_dict({"front_bright": "35", "front_ct": 5200.0})
+    assert (loaded.front_bright, loaded.front_ct) == (35, 5200)
+    assert loaded.to_dict()["front_bright"] == 35
+
+
+def test_front_light_clamp_bounds():
+    low = settings.Settings.from_dict(
+        {"front_bright": 0, "front_ct": 0}).clamp()
+    assert (low.front_bright, low.front_ct) == (1, 2700)
+
+    high = settings.Settings.from_dict(
+        {"front_bright": 500, "front_ct": 9000}).clamp()
+    assert (high.front_bright, high.front_ct) == (100, 6500)
+
+
+def test_front_light_bad_types_fall_back_to_defaults():
+    s = settings.Settings.from_dict(
+        {"front_bright": "ярко", "front_ct": None})
+    assert (s.front_bright, s.front_ct) == (60, 4000)
+
+
 def test_clamp_validates_mode_and_shutdown():
     s = settings.Settings(mode="weird", shutdown="front").clamp()
     assert (s.mode, s.shutdown) == ("top", "rear")
@@ -136,7 +163,7 @@ def test_clamp_returns_new_object_and_leaves_original_alone():
 
 def test_zones_label_returns_i18n_key():
     assert settings.Settings(zones=1).zones_label() == "zones_1"
-    assert settings.Settings(zones=2).zones_label() == "zones_custom"
+    assert settings.Settings(zones=2).zones_label() == "zones_2"
     assert settings.Settings(zones=3).zones_label() == "zones_3"
     assert settings.Settings(zones=4).zones_label() == "zones_custom"
 

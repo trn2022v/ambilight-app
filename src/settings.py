@@ -65,6 +65,8 @@ class Settings:
     autostart: bool = False
     language: str = ""
     paused: bool = False
+    front_bright: int = 60
+    front_ct: int = 4000
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object] | None) -> "Settings":
@@ -92,6 +94,8 @@ class Settings:
             autostart=_as_bool(data.get("autostart"), default.autostart),
             language=_as_str(data.get("language"), default.language),
             paused=_as_bool(data.get("paused"), default.paused),
+            front_bright=_as_int(data.get("front_bright"), default.front_bright),
+            front_ct=_as_int(data.get("front_ct"), default.front_ct),
         )
 
     def to_dict(self) -> dict:
@@ -103,7 +107,8 @@ class Settings:
 
         Границы: ``zones`` 1–4 (2 и 4 сохраняются, без округления), ``bright``
         0–100, ``saturation`` 1.0–2.5, ``top`` 0.05–1.0, ``fps`` 5–60,
-        ``min_bright`` 0–50, ``smooth_ms`` 20–1000. Неизвестный режим — ``top``,
+        ``min_bright`` 0–50, ``smooth_ms`` 20–1000, ``front_bright`` 1–100,
+        ``front_ct`` 2700–6500. Неизвестный режим — ``top``,
         неизвестное поведение при выключении — ``rear``.
         """
         return replace(
@@ -115,6 +120,8 @@ class Settings:
             fps=_clamp(self.fps, 5, 60),
             min_bright=_clamp(self.min_bright, 0, 50),
             smooth_ms=_clamp(self.smooth_ms, 20, 1000),
+            front_bright=_clamp(self.front_bright, 1, 100),
+            front_ct=_clamp(self.front_ct, 2700, 6500),
             mode=self.mode if self.mode in _MODES else "top",
             shutdown=self.shutdown if self.shutdown in _SHUTDOWNS else "rear",
         )
@@ -122,13 +129,11 @@ class Settings:
     def zones_label(self) -> str:
         """Ключ i18n для подписи про крутилку под текущее число зон.
 
-        Импортированные 2 и 4 не округляются до 1 или 3: для любого числа,
-        кроме 1 и 3, подпись честно говорит про своё число зон и про то, что
+        Импортированные 2 и 4 не округляются до 1 или 3: для любого числа
+        кроме 1–3 подпись честно говорит про своё число зон и про то, что
         крутилка работает только на статичном экране. Возвращается ключ,
         перевод — дело окна.
         """
-        if self.zones == 1:
-            return "zones_1"
-        if self.zones == 3:
-            return "zones_3"
+        if self.zones in (1, 2, 3):
+            return f"zones_{self.zones}"
         return "zones_custom"

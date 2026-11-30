@@ -1,0 +1,302 @@
+# -*- coding: utf-8 -*-
+"""Передний свет: файл окна → UDP-команды движка.
+
+Всё на 127.0.0.1: настоящая лампа не трогается. Полный цикл движка
+запускается в этом же процессе, чтобы подменить порты на локальные
+заглушки — иначе на мёртвом loopback отправок не видно.
+"""
+import json
+import socket
+import sys
+import threading
+import time
+
+import pytest
+
+
+@pytest.fixture()
+def engine_module():
+    """Движок в этом же процессе: так подменяются порты и заглушки."""
+    saved_hook = sys.excepthook
+    import ambilight
+    sys.excepthook = saved_hook          # импорт ставит свой _log_crash
+    try:
+        yield ambilight
+    finally:
+        sys.excepthook = saved_hook
+
+
+def pin_globals(monkeypatch, engine):
+    """Вернуть глобалы движка после main(): он пишет в них напрямую."""
+    for name in ("CONFIG", "LOG", "ERROR_LOG", "PIDFILE"):
+        monkeypatch.setattr(engine, name, getattr(engine, name))
+    monkeypatch.setattr(engine, "_shutting_down", False)
+
+
+def write_cfg(tmp_path, **extra):
+    cfg = tmp_path / "config.json"
+    data = {"ip": "127.0.0.1", "fps": 30, "zones": 1}
+    data.update(extra)
+    cfg.write_text(json.dumps(data), encoding="utf-8")
+    return cfg
+
+
+class LoopbackLamp:
+    """UDP/TCP-заглушки лампы: UDP отвечает токеном и пишет всё принятое."""
+
+    def __init__(self, engine, monkeypatch):
+        self.received = []
+        self.stop_event = threading.Event()
+        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.udp.bind(("127.0.0.1", 0))
+        self.udp.settimeout(0.1)
+        self.tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.tcp.bind(("127.0.0.1", 0))
+        self.tcp.listen(4)
+        self.tcp.settimeout(0.1)
+        self.conns = []
+        monkeypatch.setattr(engine, "UDP_PORT", self.udp.getsockname()[1])
+        monkeypatch.setattr(engine, "TCP_PORT", self.tcp.getsockname()[1])
+        threading.Thread(target=self._udp_loop, daemon=True).start()
+        threading.Thread(target=self._tcp_loop, daemon=True).start()
+
+    def _udp_loop(self):
+        while not self.stop_event.is_set():
+            try:
+                data, addr = self.udp.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                obj = json.loads(data.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            self.received.append((time.monotonic(), obj))
+            if obj.get("method") == "udp_sess_new":
+                reply = json.dumps({"id": obj.get("id"),
+                                    "method": "udp_sess_new",
+                                    "params": {"token": "test-token"}}) + "\r\n"
+                self.udp.sendto(reply.encode(), addr)
+
+    def _tcp_loop(self):
+        while not self.stop_event.is_set():
+            try:
+                conn, _ = self.tcp.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.conns.append(conn)
+
+    def front_commands(self):
+        return [(ts, obj) for ts, obj in list(self.received)
+                if obj.get("method") in ("set_bright", "set_ct_abx")]
+
+    def close(self):
+        self.stop_event.set()
+        for sock in (self.udp, self.tcp):
+            try:
+                sock.close()
+            except OSError:
+                pass
+        for conn in self.conns:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+class EngineRun:
+    def __init__(self, engine, monkeypatch, tmp_path, seconds=8.0,
+                 front_file=None):
+        self.engine = engine
+        self.cfg = write_cfg(tmp_path)
+        self.status = tmp_path / "status.json"
+        self.result = {}
+        extra = [] if front_file is None else ["--front-file", str(front_file)]
+        pin_globals(monkeypatch, engine)
+        monkeypatch.setattr(sys, "argv", [
+            "ambilight.py", "--engine", "--config", str(self.cfg),
+            "--ip", "127.0.0.1", "--seconds", str(seconds),
+            "--status", str(self.status)] + extra)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            self.result["code"] = self.engine.main()
+        except BaseException as exc:          # noqa: BLE001 — тест должен видеть
+            self.result["error"] = repr(exc)
+
+    def wait_for(self, predicate, timeout=6.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            if not self.thread.is_alive():
+                return predicate()
+            time.sleep(0.02)
+        return predicate()
+
+    def stop(self):
+        self.engine._shutting_down = True
+        self.thread.join(15)
+
+
+def test_front_file_applies_once_and_ignores_repeat(engine_module, monkeypatch,
+                                                    tmp_path):
+    engine = engine_module
+    front = tmp_path / "front.json"      # рядом со status.json — путь по умолчанию
+    front.write_text('{"bright": 60, "ct": 4000}', encoding="utf-8")
+    lamp = LoopbackLamp(engine, monkeypatch)
+    run = EngineRun(engine, monkeypatch, tmp_path, seconds=9.0)
+    try:
+        assert run.wait_for(lambda: len(lamp.front_commands()) >= 2)
+        assert [obj["params"] for _, obj in lamp.front_commands()] == [
+            [60, "smooth", 200], [4000, "smooth", 200]]
+        assert all(obj.get("token") == "test-token"
+                   for _, obj in lamp.front_commands())
+
+        front.write_text('{"bright": 20, "ct": 3000}', encoding="utf-8")
+        assert run.wait_for(lambda: len(lamp.front_commands()) >= 4)
+        commands = lamp.front_commands()[2:]
+        assert [obj["params"] for _, obj in commands] == [
+            [20, "smooth", 200], [3000, "smooth", 200]]
+        # две команды — не чаще одной в 150 мс
+        assert commands[1][0] - commands[0][0] >= 0.13
+
+        # Тот же файл ещё раз: содержимое не изменилось — команд нет.
+        front.write_text('{"bright": 20, "ct": 3000}', encoding="utf-8")
+        time.sleep(0.7)
+        assert len(lamp.front_commands()) == 4
+
+        # Битый JSON: движок жив, сессия не рвётся, старые значения остаются.
+        front.write_text("{not json", encoding="utf-8")
+        time.sleep(0.5)
+        assert run.thread.is_alive()
+        assert len(lamp.front_commands()) == 4
+
+        front.write_text('{"bright": 70, "ct": 5000}', encoding="utf-8")
+        assert run.wait_for(lambda: len(lamp.front_commands()) >= 6)
+        assert [obj["params"] for _, obj in lamp.front_commands()[4:]] == [
+            [70, "smooth", 200], [5000, "smooth", 200]]
+    finally:
+        run.stop()
+        lamp.close()
+
+    assert "error" not in run.result, run.result
+    assert run.result.get("code") == 0
+
+
+def test_front_values_are_applied_at_startup(engine_module, monkeypatch,
+                                             tmp_path):
+    engine = engine_module
+    (tmp_path / "front.json").write_text(
+        '{"bright": 35, "ct": 3500}', encoding="utf-8")
+    lamp = LoopbackLamp(engine, monkeypatch)
+    run = EngineRun(engine, monkeypatch, tmp_path, seconds=5.0)
+    try:
+        assert run.wait_for(lambda: len(lamp.front_commands()) >= 2)
+        assert [obj["params"] for _, obj in lamp.front_commands()] == [
+            [35, "smooth", 200], [3500, "smooth", 200]]
+    finally:
+        run.stop()
+        lamp.close()
+
+    assert "error" not in run.result, run.result
+    assert run.result.get("code") == 0
+
+
+def test_explicit_front_file_overrides_the_status_directory(
+        engine_module, monkeypatch, tmp_path):
+    engine = engine_module
+    custom = tmp_path / "custom.json"
+    lamp = LoopbackLamp(engine, monkeypatch)
+    run = EngineRun(engine, monkeypatch, tmp_path, seconds=5.0,
+                    front_file=custom)
+    try:
+        assert run.wait_for(lambda: len(lamp.front_commands()) >= 2)
+        startup = [obj["params"] for _, obj in lamp.front_commands()]
+        assert startup == [[60, "smooth", 200], [4000, "smooth", 200]]
+        # значение рядом со status.json не должно читаться
+        (tmp_path / "front.json").write_text(
+            '{"bright": 10, "ct": 2800}', encoding="utf-8")
+        time.sleep(0.6)
+        assert len(lamp.front_commands()) == 2
+
+        custom.write_text('{"bright": 45, "ct": 4300}', encoding="utf-8")
+        assert run.wait_for(lambda: len(lamp.front_commands()) >= 4)
+        assert [obj["params"] for _, obj in lamp.front_commands()[2:]] == [
+            [45, "smooth", 200], [4300, "smooth", 200]]
+    finally:
+        run.stop()
+        lamp.close()
+
+    assert "error" not in run.result, run.result
+    assert run.result.get("code") == 0
+
+
+def test_read_front_handles_missing_broken_and_out_of_range(tmp_path):
+    import ambilight
+
+    assert ambilight.read_front(None) is None
+    assert ambilight.read_front(tmp_path / "no.json") is None
+
+    path = tmp_path / "front.json"
+    path.write_text("{not json", encoding="utf-8")
+    assert ambilight.read_front(path) is None
+
+    path.write_text('{"bright": "ярко", "ct": 4000}', encoding="utf-8")
+    assert ambilight.read_front(path) is None
+
+    path.write_text('{"bright": 0, "ct": 100}', encoding="utf-8")
+    assert ambilight.read_front(path) == (1, 2700)
+
+    path.write_text('{"bright": 500, "ct": 9000}', encoding="utf-8")
+    assert ambilight.read_front(path) == (100, 6500)
+
+    path.write_text('{"bright": 61, "ct": 4100}', encoding="utf-8")
+    assert ambilight.read_front(path) == (61, 4100)
+
+
+class FakeUdp:
+    def __init__(self):
+        self.sent = []
+        self.broken = False
+
+    def _send(self, method, params):
+        if self.broken:
+            raise OSError("network is down")
+        self.sent.append((method, params))
+        return True
+
+
+def test_front_light_sends_at_most_one_command_per_150ms():
+    import ambilight
+
+    front = ambilight.FrontLight(None, 40, 3000)
+    udp = FakeUdp()
+
+    assert front.tick(udp, now=10.0) == "set_bright"
+    assert front.tick(udp, now=10.10) is None          # рано
+    assert front.tick(udp, now=10.16) == "set_ct_abx"
+    assert front.tick(udp, now=10.50) is None          # то же самое — молчим
+    assert udp.sent == [("set_bright", [40, "smooth", 200]),
+                        ("set_ct_abx", [3000, "smooth", 200])]
+
+
+def test_front_light_survives_a_failed_send():
+    import ambilight
+
+    front = ambilight.FrontLight(None, 40, 3000)
+    udp = FakeUdp()
+    udp.broken = True
+
+    assert front.tick(udp, now=10.0) is None            # исключение не выходит
+    udp.broken = False
+    assert front.tick(udp, now=10.20) == "set_bright"   # повтор после сбоя
+    assert front.tick(udp, now=10.40) == "set_ct_abx"
+    assert udp.sent == [("set_bright", [40, "smooth", 200]),
+                        ("set_ct_abx", [3000, "smooth", 200])]

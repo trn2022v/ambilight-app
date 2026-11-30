@@ -28,6 +28,8 @@ DEFAULT_CONFIG = {
     "autostart": False,
     "language": "",
     "paused": False,
+    "front_bright": 60,
+    "front_ct": 4000,
 }
 
 
@@ -46,6 +48,26 @@ def app_config_path() -> Path:
 def local_dir() -> Path:
     """Папка служебных файлов: ``%LOCALAPPDATA%\\Ambilight``."""
     return _base_dir("LOCALAPPDATA", "Local") / APP_NAME
+
+
+def front_file_path(status_path: str | Path) -> Path:
+    """Файл переднего света — рядом с ``status.json``.
+
+    Движок и окно должны прийти к одному пути, не договариваясь флагом:
+    ``--status`` уже задаёт папку служебных файлов, и ``front.json`` живёт
+    там же.
+    """
+    return Path(status_path).parent / "front.json"
+
+
+def save_front(path: str | Path, bright: int, ct: int) -> None:
+    """Записать яркость/температуру переднего света атомарно.
+
+    Движок читает этот файл раз в 200 мс, поэтому частично записанный JSON
+    был бы равносилен «значений нет». :func:`save_config` уже пишет через
+    временный файл и ``os.replace`` — используем его же.
+    """
+    save_config({"bright": int(bright), "ct": int(ct)}, path)
 
 
 def load_config() -> dict:

@@ -1,3 +1,6 @@
+import json
+from pathlib import Path
+
 import pytest
 
 import paths
@@ -75,3 +78,16 @@ def test_failed_save_keeps_previous_config(tmp_path, monkeypatch):
 def test_local_dir_uses_localappdata(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     assert paths.local_dir() == tmp_path / "Ambilight"
+
+
+def test_front_file_path_lives_next_to_status(tmp_path):
+    assert paths.front_file_path(tmp_path / "status.json") == tmp_path / "front.json"
+    assert paths.front_file_path("status.json") == Path("front.json")
+
+
+def test_save_front_writes_atomic_json(tmp_path):
+    target = tmp_path / "sub" / "front.json"
+    paths.save_front(target, 42, 4100)
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "bright": 42, "ct": 4100}
+    assert not list(target.parent.glob(".*.tmp"))

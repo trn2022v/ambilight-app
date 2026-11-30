@@ -32,6 +32,12 @@ TCP_PORT = 55443
 UDP_PORT = 55444
 WARM = 0xFFD6AA
 
+# Передний свет: файл читается раз в 200 мс, команды — не чаще 150 мс.
+FRONT_POLL = 0.2
+FRONT_GAP = 0.15
+FRONT_BRIGHT_RANGE = (1, 100)
+FRONT_CT_RANGE = (2700, 6500)
+
 
 try:  # when started in background stdout may be cp1251 or absent
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -671,11 +677,108 @@ def level(c, bright_max, min_bright):
     return max(min_bright, int(bright_max * (0.2 + 0.8 * luma(c) / 255.0)))
 
 
+# ---------- передний свет ----------
+def _front_int(value, low, high):
+    """Целое в допустимых границах; ``None`` для мусора и bool."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return max(low, min(high, number))
+
+
+def read_front(path):
+    """Прочитать ``{"bright": int, "ct": int}``; ``None`` — файла нет/битый.
+
+    Ошибки здесь штатные: окно могло ещё не записать файл, а запись могла
+    совпасть с чтением. Ни одна из них не должна трогать цветовой цикл.
+    """
+    if not path:
+        return None
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    bright = _front_int(data.get("bright"), *FRONT_BRIGHT_RANGE)
+    ct = _front_int(data.get("ct"), *FRONT_CT_RANGE)
+    if bright is None or ct is None:
+        return None
+    return bright, ct
+
+
+class FrontLight:
+    """Яркость и температура основного света — по файлу от окна.
+
+    Значения применяются один раз при старте и дальше только по изменению
+    файла: повтор той же пары не шлёт команду. Отправка не чаще
+    :data:`FRONT_GAP`: ``set_bright`` и ``set_ct_abx`` — две разные команды,
+    вторая уйдёт следующим тиком. Неудачная отправка не меняет цветовой
+    цикл и не бросает исключение наружу; она повторяется на следующем тике,
+    чтобы значения доехали, когда лампа снова ответит.
+    """
+
+    def __init__(self, path, bright=60, ct=4000, gap=FRONT_GAP,
+                 poll=FRONT_POLL):
+        self.path = path
+        bright = _front_int(bright, *FRONT_BRIGHT_RANGE)
+        ct = _front_int(ct, *FRONT_CT_RANGE)
+        self.target = (60 if bright is None else bright,
+                       4000 if ct is None else ct)
+        self.gap = gap
+        self.poll_interval = poll
+        self.last_read = 0.0
+        self.last_send = 0.0
+        self.sent_bright = None
+        self.sent_ct = None
+
+    def poll(self, now):
+        """Подхватить файл не чаще раза в 200 мс; битый — игнорировать."""
+        if now - self.last_read < self.poll_interval:
+            return
+        self.last_read = now
+        data = read_front(self.path)
+        if data is not None:
+            self.target = data
+
+    def tick(self, udp, now):
+        """Отправить не более одной команды; вернуть её имя или ``None``."""
+        if now - self.last_send < self.gap:
+            return None
+        bright, ct = self.target
+        if self.sent_bright != bright:
+            method, params = "set_bright", [bright, "smooth", 200]
+        elif self.sent_ct != ct:
+            method, params = "set_ct_abx", [ct, "smooth", 200]
+        else:
+            return None
+        self.last_send = now
+        try:
+            ok = udp._send(method, params)
+        except Exception:
+            # Файл мог исчезнуть, лампа — моргнуть: цвет и сессия важнее.
+            ok = False
+        if not ok:
+            # Не применено — попробуем снова на следующем тике, но не чаще
+            # 150 мс: значения должны доехать, когда сеть вернётся.
+            return None
+        if method == "set_bright":
+            self.sent_bright = bright
+        else:
+            self.sent_ct = ct
+        return method
+
+
 # ---------- конфиг ----------
 def load_config():
     default = {"ip": "192.168.1.10", "fps": 15, "mode": "top", "top": 0.25,
                "bright": 80, "saturation": 1.35, "min_bright": 8,
-               "zones": 3, "shutdown": "all", "smooth_ms": 150}
+               "zones": 3, "shutdown": "all", "smooth_ms": 150,
+               "front_bright": 60, "front_ct": 4000}
     if os.path.exists(CONFIG):
         try:
             with open(CONFIG, encoding="utf-8-sig") as f:
@@ -935,6 +1038,8 @@ def main():
     ap.add_argument("--log", help="путь к файлу лога")
     ap.add_argument("--status", help="путь к status.json для окна")
     ap.add_argument("--pause-file", dest="pause_file", help="файл-флаг паузы")
+    ap.add_argument("--front-file", dest="front_file",
+                    help="файл переднего света (по умолчанию front.json рядом с --status)")
     pre, _ = ap.parse_known_args()
     if pre.config:
         CONFIG = pre.config
@@ -1026,6 +1131,9 @@ def main():
     udp = None
     last_ok_send = 0.0
     error_text = ""
+    front = FrontLight(
+        args.front_file or str(paths.front_file_path(args.status or CONFIG)),
+        cfg.get("front_bright", 60), cfg.get("front_ct", 4000))
 
     def finish_status():
         """Чистый выход — stopped; пауза важнее и в последней записи."""
@@ -1233,6 +1341,12 @@ def main():
                         udp.poll()
                 elif wall - udp.last_keepalive > 9.0:
                     udp.keepalive()
+
+                # передний свет: файл окна, без TCP и без квоты. Ошибки
+                # внутри FrontLight, цветовой цикл о них не знает.
+                front.poll(now)
+                if udp.token:
+                    front.tick(udp, now)
 
                 # по TCP квота ~60 команд в минуту, поэтому резерв — кадр в 1.5 с
                 can_send = udp.token is not None or (wall - tcp_last >= 1.5)
