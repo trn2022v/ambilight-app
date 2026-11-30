@@ -1,0 +1,144 @@
+"""Строки интерфейса на русском и английском.
+
+Каждая видимая надпись окна берётся отсюда через :func:`tr`. Язык выбирается
+один раз при старте (:func:`detect_language` → :func:`set_language`) и дальше
+меняется только явно. Неизвестный ключ возвращается как есть, а неудачное
+форматирование не роняет отрисовку — окно важнее текста.
+"""
+
+from __future__ import annotations
+
+_LANGUAGE_NAMES = ("ru", "en")
+
+# Низкие 10 бит языка интерфейса Windows: 0x19 — русский (0x0419 ru-RU).
+_LANG_RUSSIAN = 0x19
+_LANG_MASK = 0x3FF
+
+STRINGS: dict[str, dict[str, str]] = {
+    "ru": {
+        "app_title": "Ambilight",
+        "lamp_line": "Лампа: {ip} · {model}",
+        "status_connected": "Подключено по UDP",
+        "status_tcp": "TCP-резерв, 1 кадр в 1.5 с",
+        "status_silent": "Лампа не отвечает",
+        "status_paused": "Пауза",
+        "status_stopped": "Остановлено",
+        "status_crashed": "Движок упал",
+        "find": "Найти",
+        "zones": "Зоны:",
+        "zones_1": "1 — крутилка работает",
+        "zones_3": "3 — три цвета, крутилка только на статичном экране",
+        "zones_note": "Крутилка меняет цвет подсветки в реальном времени.",
+        "brightness": "Яркость",
+        "saturation": "Насыщенность",
+        "strip": "Полоса",
+        "advanced": "Дополнительно",
+        "mode": "режим:",
+        "fps": "fps:",
+        "min_bright": "мин. яркость:",
+        "shutdown": "при выключении:",
+        "shutdown_all": "вся подсветка",
+        "shutdown_rear": "только задняя",
+        "pause": "Пауза",
+        "resume": "Продолжить",
+        "autostart": "Автозапуск при входе",
+        "restart": "Перезапустить",
+        "exit": "Выход",
+        "searching": "Ищу лампы в сети…",
+        "not_found": "Лампа не найдена.",
+        "found_one": "Найдена одна лампа",
+        "found_many": "Найдено несколько ламп",
+        "manual_ip": "IP вручную:",
+        "lan_hint": (
+            "Лампа и компьютер должны быть в одной сети, "
+            "а в приложении Yeelight включён LAN Control."
+        ),
+        "non_lamp_warning": (
+            "Прошивка этой модели не проверялась — работать может не всё."
+        ),
+    },
+    "en": {
+        "app_title": "Ambilight",
+        "lamp_line": "Lamp: {ip} · {model}",
+        "status_connected": "Connected over UDP",
+        "status_tcp": "TCP fallback, 1 frame per 1.5 s",
+        "status_silent": "Lamp not responding",
+        "status_paused": "Paused",
+        "status_stopped": "Stopped",
+        "status_crashed": "Engine crashed",
+        "find": "Find",
+        "zones": "Zones:",
+        "zones_1": "1 — the dial works",
+        "zones_3": "3 — three colours, the dial works on static screens only",
+        "zones_note": "The dial changes the backlight colour in real time.",
+        "brightness": "Brightness",
+        "saturation": "Saturation",
+        "strip": "Strip",
+        "advanced": "Advanced",
+        "mode": "mode:",
+        "fps": "fps:",
+        "min_bright": "min brightness:",
+        "shutdown": "on shutdown:",
+        "shutdown_all": "all lights",
+        "shutdown_rear": "rear only",
+        "pause": "Pause",
+        "resume": "Resume",
+        "autostart": "Start with Windows",
+        "restart": "Restart",
+        "exit": "Exit",
+        "searching": "Searching for lamps…",
+        "not_found": "No lamp found.",
+        "found_one": "One lamp found",
+        "found_many": "Several lamps found",
+        "manual_ip": "IP address:",
+        "lan_hint": (
+            "The lamp and this PC must be on the same network, "
+            "with LAN Control enabled in the Yeelight app."
+        ),
+        "non_lamp_warning": (
+            "This model's firmware is untested — some things may not work."
+        ),
+    },
+}
+
+_language = "en"
+
+
+def _ui_language() -> int:
+    """Идентификатор языка интерфейса Windows; ``0``, если спросить не вышло.
+
+    ``ctypes.windll`` есть только на Windows, поэтому вне её (CI, тесты)
+    отдаём ``0`` — :func:`detect_language` превратит это в ``"en"``.
+    """
+    try:
+        import ctypes
+
+        return int(ctypes.windll.kernel32.GetUserDefaultUILanguage())
+    except Exception:
+        return 0
+
+
+def detect_language() -> str:
+    """Язык системы: ``"ru"`` для русской Windows, иначе ``"en"``."""
+    return "ru" if (_ui_language() & _LANG_MASK) == _LANG_RUSSIAN else "en"
+
+
+def set_language(code: str) -> None:
+    """Задать язык интерфейса; всё, кроме ``"ru"``, — английский."""
+    global _language
+    _language = code if code in _LANGUAGE_NAMES else "en"
+
+
+def tr(key: str, **kw) -> str:
+    """Строка ``key`` на текущем языке, с подстановкой ``kw``.
+
+    Неизвестный ключ возвращается сам собой; если для шаблона не хватает
+    аргументов, возвращается шаблон без подстановки. Исключений нет.
+    """
+    text = STRINGS.get(_language, {}).get(key)
+    if text is None:
+        return key
+    try:
+        return text.format(**kw)
+    except (KeyError, IndexError, ValueError):
+        return text

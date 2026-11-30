@@ -1,0 +1,79 @@
+"""Тесты строк интерфейса: оба языка, форматирование, выбор языка."""
+
+import i18n
+
+# Ровно тот набор ключей, который ждёт окно настроек (Task 8).
+KEYS = {
+    "app_title", "lamp_line",
+    "status_connected", "status_tcp", "status_silent", "status_paused",
+    "status_stopped", "status_crashed",
+    "find", "zones", "zones_1", "zones_3", "zones_note",
+    "brightness", "saturation", "strip", "advanced",
+    "mode", "fps", "min_bright", "shutdown",
+    "shutdown_all", "shutdown_rear",
+    "pause", "resume", "autostart", "restart", "exit",
+    "searching", "not_found", "found_one", "found_many",
+    "manual_ip", "lan_hint", "non_lamp_warning",
+}
+
+
+def test_every_key_exists_in_both_languages():
+    assert set(i18n.STRINGS["ru"]) == set(i18n.STRINGS["en"])
+
+
+def test_key_set_is_exact():
+    """Лишний ключ — это строка, которую окно не покажет, а тесты не заметят."""
+    assert set(i18n.STRINGS["ru"]) == KEYS
+
+
+def test_tr_formats_placeholders(monkeypatch):
+    i18n.set_language("en")
+    assert "192.168.1.10" in i18n.tr("lamp_line", ip="192.168.1.10", model="lamp15")
+
+
+def test_tr_falls_back_to_key_on_unknown(monkeypatch):
+    i18n.set_language("en")
+    assert i18n.tr("no_such_key") == "no_such_key"
+
+
+def test_tr_returns_unformatted_on_missing_placeholder(monkeypatch):
+    """Недостающий аргумент не должен ронять окно при отрисовке."""
+    i18n.set_language("en")
+    assert i18n.tr("lamp_line", ip="192.168.1.10") == i18n.STRINGS["en"]["lamp_line"]
+
+
+def test_tr_returns_unformatted_on_stray_placeholder(monkeypatch):
+    i18n.set_language("en")
+    assert i18n.tr("find", bogus="x") == i18n.STRINGS["en"]["find"]
+
+
+def test_tr_switches_language(monkeypatch):
+    i18n.set_language("ru")
+    ru = i18n.tr("pause")
+    i18n.set_language("en")
+    assert i18n.tr("pause") != ru
+
+
+def test_set_language_rejects_unknown_and_falls_back_to_en(monkeypatch):
+    i18n.set_language("de")
+    assert i18n.tr("pause") == i18n.STRINGS["en"]["pause"]
+
+
+def test_detect_language_reads_locale(monkeypatch):
+    monkeypatch.setattr(i18n, "_ui_language", lambda: 0x419)   # ru-RU
+    assert i18n.detect_language() == "ru"
+
+
+def test_detect_language_reports_en_for_other_locales(monkeypatch):
+    monkeypatch.setattr(i18n, "_ui_language", lambda: 0x409)   # en-US
+    assert i18n.detect_language() == "en"
+
+
+def test_detect_language_masks_low_ten_bits(monkeypatch):
+    """0x0419 — ru-RU; старшие биты (список языков) не должны мешать."""
+    monkeypatch.setattr(i18n, "_ui_language", lambda: 0x0419)
+    assert i18n.detect_language() == "ru"
+
+
+def test_ui_language_returns_int():
+    assert isinstance(i18n._ui_language(), int)
