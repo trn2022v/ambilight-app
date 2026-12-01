@@ -1194,3 +1194,33 @@ def test_hotkey_pause_action_updates_the_tray_label(tmp_path, monkeypatch):
         assert pause_item.text(None) == i18n.tr("resume")
     finally:
         instance.destroy()
+
+def test_window_height_covers_the_footer_after_every_reflow(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    try:
+        instance.show()
+        for _ in range(3):
+            instance.root.update_idletasks()
+            instance.root.update()
+        assert instance.root.winfo_height() >= instance.root.winfo_reqheight()
+        assert instance.pause_button.winfo_ismapped()
+        assert instance.diagnostics_button.winfo_ismapped()
+
+        instance.language_buttons["en"].invoke()
+        for _ in range(3):
+            instance.root.update_idletasks()
+            instance.root.update()
+        assert instance.root.winfo_height() >= instance.root.winfo_reqheight()
+        assert instance.pause_button.winfo_ismapped()
+        assert instance.diagnostics_button.winfo_ismapped()
+
+        instance.toggle_advanced()
+        for _ in range(3):
+            instance.root.update_idletasks()
+            instance.root.update()
+        assert instance.root.winfo_height() >= instance.root.winfo_reqheight()
+        assert instance.pause_button.winfo_ismapped()
+        assert instance.diagnostics_button.winfo_ismapped()
+    finally:
+        i18n.set_language("en")
+        instance.destroy()

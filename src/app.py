@@ -88,6 +88,7 @@ REDISCOVER_AFTER = 30.0
 WINDOW_WIDTH = 460
 WINDOW_HEIGHT = 540
 ADVANCED_HEIGHT = 64
+WORKAREA_FRACTION = 0.9
 ZONE_WRAP = WINDOW_WIDTH - 96
 ICON_PATH = Path(__file__).resolve().parent.parent / "assets" / "icon.ico"
 
@@ -386,6 +387,8 @@ class AmbilightApp:
         self._actions_job: str | None = None
         self._save_job: str | None = None
         self._schedule_job: str | None = None
+        self._fit_job: str | None = None
+        self._last_fit: tuple[int, int] | None = None
         self._front_job: str | None = None
         self._front_retry_job: str | None = None
         self._error: str | None = None
@@ -1786,6 +1789,7 @@ class AmbilightApp:
 
     def _show_update(self, version: str) -> None:
         self.update_var.set(i18n.tr("update_available", version=version))
+        self._fit_size()
 
     def diagnostics_payload(self) -> str:
         try:
@@ -1927,14 +1931,17 @@ class AmbilightApp:
             pass
 
     def _fit_size(self) -> None:
-        """Подогнать окно под содержимое — и по ширине, и по высоте.
+        """Подогнать окно под реальный запрос содержимого.
 
-        При 125 % подписи зон и кнопка «Найти» не влезают в 380 px, поэтому
-        ширина тоже берётся не меньше запрошенной виджетами, а не жёстко 380.
+        Сначала даём Tk разложить всё (включая footer и строку версии), затем
+        синхронизируем карточки и меряем ``reqheight`` ещё раз. Высота
+        ограничена 90 % экрана; «Дополнительно» уже скроллится, поэтому
+        нижние кнопки не должны уезжать за край.
         """
         if self._quitting or self.root.state() == "withdrawn":
             return
         try:
+            self.root.update_idletasks()
             for name in ("lamp_card", "backlight_card", "light_card"):
                 card = getattr(self, name, None)
                 if card is not None:
@@ -1942,7 +1949,19 @@ class AmbilightApp:
             self.root.update_idletasks()
             width = max(WINDOW_WIDTH, self.root.winfo_reqwidth())
             height = max(WINDOW_HEIGHT, self.root.winfo_reqheight())
+            limit = max(200, int(self.root.winfo_screenheight()
+                                 * WORKAREA_FRACTION))
+            height = min(height, limit)
+            size = (width, height)
+            if size == self._last_fit:
+                return
+            self._last_fit = size
             self.root.geometry(f"{width}x{height}")
+            # Ещё один проход после того, как оконный менеджер применил
+            # геометрию: поздние <Configure> могут немного изменить запрос.
+            if self._fit_job is not None:
+                self._cancel(self._fit_job)
+            self._fit_job = self._after(0, self._fit_size)
         except tk.TclError:
             pass
 
@@ -1983,6 +2002,7 @@ class AmbilightApp:
         self._actions_job = None
         self._save_job = None
         self._schedule_job = None
+        self._fit_job = None
         self._front_job = None
         self._front_retry_job = None
 
