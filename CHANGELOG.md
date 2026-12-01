@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.2] - 2026-12-01
+
+### Fixed
+
+- The «Дополнительно» section no longer has its own scrollbar: every row is
+  visible at once and the window grows only in height.
+- The advanced rows are laid out in two columns, so expanding the section no
+  longer doubles the window width.
 ## [1.3.1] - 2026-12-01
 
 ### Fixed
