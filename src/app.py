@@ -862,11 +862,17 @@ class AmbilightApp:
         if self._building or self._quitting or not self._built:
             return
         self._clear_error()
+        previous = self.settings
         self.settings = self._collect_settings().clamp()
         self._refresh_zone_note()
         self._refresh_value_labels()
         self._schedule_save()
-        if self.supervisor.is_running():
+        # saturation/zones/top/mode/fps/min_bright/smooth_ms/fps_idle/monitor
+        # движок читает из конфига на ходу; рестарт нужен только этим ключам.
+        if self.supervisor.is_running() and (
+                previous.bright != self.settings.bright
+                or previous.shutdown != self.settings.shutdown
+                or previous.ip != self.settings.ip):
             self._schedule_restart()
 
     def _write_front_file(self) -> bool:
@@ -879,7 +885,7 @@ class AmbilightApp:
         settings = self.settings.clamp()
         try:
             paths.save_front(self.front_path, settings.front_bright,
-                             settings.front_ct)
+                             settings.front_ct, settings.front_on)
         except OSError:
             return False
         return True
@@ -952,9 +958,8 @@ class AmbilightApp:
         self.settings = Settings.from_dict(
             {**self.settings.to_dict(), "front_on": value})
         self._update_front_on_button()
+        self._flush_front_write()
         self._save()
-        if self.supervisor.is_running():
-            self._schedule_restart()
 
     def _on_language_change(self, *_args) -> None:
         if self._building or self._quitting or not self._built:

@@ -17,6 +17,8 @@ APP_NAME = "Ambilight"
 DEFAULT_CONFIG = {
     "ip": "",
     "fps": 30,
+    "fps_idle": 10,
+    "monitor": 1,
     "mode": "top",
     "top": 0.15,
     "zones": 3,
@@ -85,7 +87,8 @@ def _sweep_front_temps(path: Path, max_age: float = 60.0) -> None:
             continue
 
 
-def save_front(path: str | Path, bright: int, ct: int) -> None:
+def save_front(path: str | Path, bright: int, ct: int,
+               on: bool | None = None) -> None:
     """Записать яркость/температуру переднего света.
 
     Без ``fsync``: файл читается движком раз в 200 мс, а потеря записи при
@@ -99,9 +102,11 @@ def save_front(path: str | Path, bright: int, ct: int) -> None:
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.",
                                suffix=".tmp")
     try:
+        payload = {"bright": int(bright), "ct": int(ct)}
+        if on is not None:
+            payload["on"] = bool(on)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"bright": int(bright), "ct": int(ct)}, f,
-                      ensure_ascii=False, indent=2)
+            json.dump(payload, f, ensure_ascii=False, indent=2)
             f.flush()
         os.replace(tmp, path)
     except BaseException:

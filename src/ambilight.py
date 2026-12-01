@@ -724,7 +724,8 @@ def read_front(path):
     ct = _front_int(data.get("ct"), *FRONT_CT_RANGE)
     if bright is None or ct is None:
         return None
-    return bright, ct
+    on = data.get("on")
+    return bright, ct, (on if isinstance(on, bool) else None)
 
 
 class FrontTcp:
@@ -953,12 +954,13 @@ class FrontLight:
     """
 
     def __init__(self, path, bright=60, ct=4000, gap=FRONT_GAP,
-                 poll=FRONT_POLL, send=None):
+                 poll=FRONT_POLL, send=None, on=True):
         self.path = path
         bright = _front_int(bright, *FRONT_BRIGHT_RANGE)
         ct = _front_int(ct, *FRONT_CT_RANGE)
         self.target = (60 if bright is None else bright,
-                       4000 if ct is None else ct)
+                       4000 if ct is None else ct,
+                       bool(on))
         self.gap = gap
         self.poll_interval = poll
         # callable(method, params) -> bool; в движке это _fire(ip, ...)
@@ -970,6 +972,8 @@ class FrontLight:
         # Команды только после того, как окно действительно что-то записало:
         # иначе каждый старт перебивал бы физическую крутилку дефолтами.
         self.seen = False
+        # Файл изменился уже после первого чтения — нужна новая сессия.
+        self.changed = False
 
     def poll(self, now):
         """Подхватить файл не чаще раза в 200 мс; битый — игнорировать."""
@@ -978,8 +982,30 @@ class FrontLight:
         self.last_read = now
         data = read_front(self.path)
         if data is not None:
-            self.target = data
+            bright, ct, on = data
+            target = (bright, ct, self.target[2] if on is None else on)
+            if self.seen and target != self.target:
+                self.changed = True
+            self.target = target
             self.seen = True
+
+    def take_change(self):
+        changed = self.changed
+        self.changed = False
+        return changed
+
+    def applied(self):
+        """Оба значения уже подтверждены на текущей сессии."""
+        if not self.seen:
+            return True
+        return (self.sent_bright == self.target[0]
+                and self.sent_ct == self.target[1])
+
+    def reset_applied(self):
+        """Новая UDP-сессия: яркость и температуру нужно отправить заново."""
+        self.sent_bright = None
+        self.sent_ct = None
+        self.last_send = 0.0
 
     def tick(self, now):
         """Отправить не более одной команды; вернуть её имя или ``None``."""
@@ -987,7 +1013,7 @@ class FrontLight:
             return None
         if now - self.last_send < self.gap:
             return None
-        bright, ct = self.target
+        bright, ct, _on = self.target
         if self.sent_bright != bright:
             method, params = "set_bright", [bright, "smooth", 200]
         elif self.sent_ct != ct:
@@ -1016,7 +1042,8 @@ def load_config():
     default = {"ip": "192.168.1.10", "fps": 15, "mode": "top", "top": 0.25,
                "bright": 80, "saturation": 1.35, "min_bright": 8,
                "zones": 3, "shutdown": "all", "smooth_ms": 150,
-               "front_bright": 60, "front_ct": 4000, "front_on": True}
+               "front_bright": 60, "front_ct": 4000, "front_on": True,
+               "fps_idle": 10, "monitor": 1}
     if os.path.exists(CONFIG):
         try:
             with open(CONFIG, encoding="utf-8-sig") as f:
@@ -1244,6 +1271,41 @@ def single_instance():
     return handle
 
 
+def _live_number(value, low, high, cast, default):
+    try:
+        number = cast(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(low, min(high, number))
+
+
+def live_settings(cfg):
+    """Ключи, которые движок применяет из config.json без перезапуска."""
+    return {
+        "saturation": _live_number(cfg.get("saturation"), 1.0, 2.5,
+                                   float, 1.35),
+        "zones": _live_number(cfg.get("zones"), 1, 4, int, 3),
+        "top": _live_number(cfg.get("top"), 0.05, 1.0, float, 0.25),
+        "mode": (cfg.get("mode") if cfg.get("mode") in
+                 ("top", "average", "edge") else "top"),
+        "min_bright": _live_number(cfg.get("min_bright"), 0, 50, int, 8),
+        "smooth_ms": _live_number(cfg.get("smooth_ms"), 20.0, 1000.0,
+                                  float, 150.0),
+        "fps": _live_number(cfg.get("fps"), 5.0, 60.0, float, 15.0),
+        "fps_idle": _live_number(cfg.get("fps_idle"), 2.0, 30.0, float, 10.0),
+        "monitor": _live_number(cfg.get("monitor"), 1, 8, int, 1),
+    }
+
+
+def pick_monitor(sct, index):
+    """Экран по номеру (1 = основной); неизвестный номер — основной."""
+    monitors = sct.monitors
+    try:
+        return monitors[index]
+    except (IndexError, KeyError):
+        return monitors[1] if len(monitors) > 1 else monitors[0]
+
+
 def persists_config(args):
     """Сохранять ли CLI-переопределения в ``config.json``.
 
@@ -1378,7 +1440,7 @@ def main():
     front = FrontLight(
         args.front_file or str(paths.front_file_path(args.status or CONFIG)),
         cfg.get("front_bright", 60), cfg.get("front_ct", 4000),
-        send=front_tcp.send)
+        send=front_tcp.send, on=bool(cfg.get("front_on", True)))
 
     def finish_status():
         """Чистый выход — stopped; пауза важнее и в последней записи."""
@@ -1422,6 +1484,7 @@ def main():
         cfg.update(fps=args.fps, mode=args.mode, top=args.top,
                    zones=args.zones, bright=args.bright, saturation=args.saturation,
                    smooth_ms=args.smooth_ms)
+        live = live_settings(cfg)
         if persists_config(args):
             # запуск с --seconds или --config — это проверка/режим окна:
             # настройки из CLI не должны оседать в config.json
@@ -1459,8 +1522,14 @@ def main():
         level_sent = False
         # Основной свет: toggle применяется один раз на сессию, до сегментов.
         main_power_done = False
-        front_on = bool(cfg.get("front_on", True))
-        frame_delay = 1.0 / max(1.0, args.fps)
+        frame_delay = 1.0 / max(1.0, live["fps"])
+        last_change_at = time.time()
+        front_hold_until = 0.0
+        try:
+            config_mtime = os.path.getmtime(CONFIG)
+        except OSError:
+            config_mtime = 0.0
+        config_checked = 0.0
         next_tick = time.perf_counter()
         tcp_last = 0.0
         tcp_brt = 0.0
@@ -1560,9 +1629,21 @@ def main():
                 if _shutting_down or os.path.exists(stop_flag):
                     break
 
+                wall_now = time.time()
+                if wall_now - config_checked >= 1.0:
+                    config_checked = wall_now
+                    try:
+                        mtime = os.path.getmtime(CONFIG)
+                    except OSError:
+                        mtime = 0.0
+                    if mtime and mtime != config_mtime:
+                        config_mtime = mtime
+                        live.update(live_settings(load_config()))
+                monitor = pick_monitor(sct, live["monitor"])
+
                 try:
-                    got = grab_zones(sct, monitor, args.mode, args.top,
-                                     args.zones)
+                    got = grab_zones(sct, monitor, live["mode"], live["top"],
+                                     live["zones"])
                 except Exception:
                     # любая осечка захвата — пропуск кадра, не падение
                     got = None
@@ -1603,7 +1684,7 @@ def main():
 
                 dt = (now - prev_t) if prev_t else frame_delay
                 prev_t = now
-                a = 1.0 - math.exp(-dt * 1000.0 / max(20.0, args.smooth_ms))
+                a = 1.0 - math.exp(-dt * 1000.0 / max(20.0, live["smooth_ms"]))
                 if smooth is None or len(smooth) != len(cols):
                     smooth = [c[:] for c in cols]
                     smooth_lum = lums[:]
@@ -1611,7 +1692,7 @@ def main():
                     smooth = [[sp + (cp - sp) * a for sp, cp in zip(s, c)]
                               for s, c in zip(smooth, cols)]
                     smooth_lum = [sp + (cp - sp) * a for sp, cp in zip(smooth_lum, lums)]
-                smooth = [boost(c, args.saturation) for c in smooth]
+                smooth = [boost(c, live["saturation"]) for c in smooth]
 
                 # один кадр = один захват: раньше цикл снимал экран вдвое чаще,
                 # чем отправлял цвет, и половина работы уходила в никуда
@@ -1644,11 +1725,23 @@ def main():
                 # передний свет: одно TCP-соединение на пачку команд,
                 # ошибки внутри FrontLight/FrontTcp. UDP-сессия не участвует.
                 front.poll(now)
+                if front.take_change():
+                    # Лампа принимает яркость/температуру/питание только в
+                    # начале сессии: пересоздаём её и применяем заново.
+                    level_sent = False
+                    main_power_done = False
+                    last_segments = None
+                    last_color = None
+                    front.reset_applied()
+                    front_hold_until = wall + 3.0
+                    if udp.token is not None:
+                        udp_try = wall
+                        udp.reopen()
                 if udp.token is not None:
                     if not main_power_done:
                         # main_power читается всегда, toggle — только раннее
                         # окно сессии, до первого set_segment_rgb.
-                        front_tcp.ensure_main_power(front_on)
+                        front_tcp.ensure_main_power(front.target[2])
                         main_power_done = True
                     front.tick(now)
                     front_tcp.idle()
@@ -1657,13 +1750,16 @@ def main():
                     front_tcp.close()
 
                 # по TCP квота ~60 команд в минуту, поэтому резерв — кадр в 1.5 с
-                can_send = udp.token is not None or (wall - tcp_last >= 1.5)
-                if can_send and not paused:
+                frame_changed = False
+                hold_segments = (live["zones"] > 1 and wall < front_hold_until
+                                 and front.seen and not front.applied())
+                can_send = (udp.token is not None or (wall - tcp_last >= 1.5))
+                if can_send and not paused and not hold_segments:
                     try:
-                        lvl = max(1, max(cfg["min_bright"],
+                        lvl = max(1, max(live["min_bright"],
                                           int(args.bright * (0.2 + 0.8 * max(smooth_lum) / 255.0))))
 
-                        if args.zones > 1:
+                        if live["zones"] > 1:
                             raw = [clamp(c) for c in smooth]
                             # Замер на лампе: bg_set_bright действует только до
                             # первого set_segment_rgb этой UDP-сессии. После
@@ -1694,6 +1790,7 @@ def main():
                                     if ok:
                                         last_color = None
                                         dark = True
+                                        frame_changed = True
                             else:
                                 if dark:
                                     dark = False
@@ -1709,6 +1806,7 @@ def main():
                                            or any(abs(a - b) > 8
                                                   for ca, cb in zip(cols, last_segments)
                                                   for a, b in zip(ca, cb)))
+                                frame_changed = changed
                                 if not changed:
                                     ok = True
                                 elif udp.token:
@@ -1742,6 +1840,7 @@ def main():
                             c = clamp(smooth[0])
                             if last_color is None or max(abs(x - y) for x, y in zip(c, last_color)) > 2 or \
                                     abs(lvl - (last_color[3] if len(last_color) > 3 else lvl)) > 6:
+                                frame_changed = True
                                 if udp.token:
                                     ok = udp.frame(c[0], c[1], c[2], lvl)
                                 else:
@@ -1756,6 +1855,12 @@ def main():
                         error_text = str(e)
                     if udp.token is None:
                         tcp_last = wall
+
+                if frame_changed:
+                    last_change_at = wall
+                idle_now = (time.time() - last_change_at) > 1.5
+                target_fps = live["fps_idle"] if idle_now else live["fps"]
+                frame_delay = 1.0 / max(1.0, float(target_fps))
 
                 emit_status()
 

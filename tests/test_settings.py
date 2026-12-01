@@ -178,3 +178,16 @@ def test_front_on_default_and_roundtrip():
     assert settings.Settings.from_dict({"front_on": 0}).front_on is False
     assert settings.Settings.from_dict({"front_on": "yes"}).front_on is True
     assert settings.Settings(front_on=False).to_dict()["front_on"] is False
+
+def test_fps_idle_and_monitor_defaults_and_clamps():
+    s = settings.Settings()
+    assert (s.fps_idle, s.monitor) == (10, 1)
+
+    low = settings.Settings(fps_idle=1, monitor=0).clamp()
+    assert (low.fps_idle, low.monitor) == (2, 1)
+
+    high = settings.Settings(fps_idle=99, monitor=99).clamp()
+    assert (high.fps_idle, high.monitor) == (30, 8)
+
+    parsed = settings.Settings.from_dict({"fps_idle": "12", "monitor": "3"})
+    assert (parsed.fps_idle, parsed.monitor) == (12, 3)

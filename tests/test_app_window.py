@@ -783,7 +783,7 @@ def test_front_sliders_write_front_json_and_save_config(tmp_path):
         instance._flush_save()
 
         assert json.loads((tmp_path / "front.json").read_text(encoding="utf-8")) == {
-            "bright": 22, "ct": 5200}
+            "bright": 22, "ct": 5200, "on": True}
         config = read_config(tmp_path)
         assert (config["front_bright"], config["front_ct"]) == (22, 5200)
         assert instance.front_bright_value_var.get() == "22%"
@@ -793,7 +793,7 @@ def test_front_sliders_write_front_json_and_save_config(tmp_path):
         instance.front_ct_var.set(1000)
         instance._flush_save()
         assert json.loads((tmp_path / "front.json").read_text(encoding="utf-8")) == {
-            "bright": 100, "ct": 2700}
+            "bright": 100, "ct": 2700, "on": True}
         assert read_config(tmp_path)["front_bright"] == 100
         assert read_config(tmp_path)["front_ct"] == 2700
         assert instance._restart_job is None     # свет не требует рестарта движка
@@ -806,7 +806,7 @@ def test_front_json_is_seeded_from_saved_settings_on_launch(tmp_path):
                                    "front_bright": 33, "front_ct": 4800})
     try:
         assert json.loads((tmp_path / "front.json").read_text(encoding="utf-8")) == {
-            "bright": 33, "ct": 4800}
+            "bright": 33, "ct": 4800, "on": True}
         assert instance.front_bright_var.get() == 33
         assert instance.front_ct_var.get() == 4800
     finally:
@@ -902,14 +902,14 @@ def test_front_slider_writes_are_debounced_to_the_last_value(tmp_path,
         assert calls == []                    # запись отложена
 
         instance._flush_front_write()
-        assert calls[-1][1:] == (33, 4000)
+        assert calls[-1][1:] == (33, 4000, True)
 
         instance.front_bright_var.set(44)
         instance.front_bright_var.set(55)
         assert len(calls) == 1                # пачка ещё не записана
         instance._flush_front_write()
         assert len(calls) == 2                # одна запись на пачку
-        assert calls[-1][1:] == (55, 4000)    # последнее значение не потеряно
+        assert calls[-1][1:] == (55, 4000, True)    # последнее значение не потеряно
     finally:
         instance.destroy()
 
@@ -997,11 +997,11 @@ def test_seed_write_failure_is_retried_once(tmp_path, monkeypatch):
 
         assert len(calls) == 2
         assert json.loads((tmp_path / "front.json").read_text(
-            encoding="utf-8")) == {"bright": 33, "ct": 4800}
+            encoding="utf-8")) == {"bright": 33, "ct": 4800, "on": True}
     finally:
         instance.destroy()
 
-def test_main_light_toggle_flips_saves_and_restarts(tmp_path):
+def test_main_light_toggle_flips_saves_without_restart(tmp_path):
     class RunningSupervisor(FakeSupervisor):
         def is_running(self):
             return True
@@ -1017,12 +1017,16 @@ def test_main_light_toggle_flips_saves_and_restarts(tmp_path):
         assert instance.front_on_var.get() is False
         assert read_config(tmp_path)["front_on"] is False
         assert instance.front_on_button.cget("text") == i18n.tr("light_off")
-        assert instance._restart_job is not None
+        assert instance._restart_job is None
+        assert json.loads((tmp_path / "front.json").read_text(
+            encoding="utf-8"))["on"] is False
 
         instance.front_on_button.invoke()
         assert instance.front_on_var.get() is True
         assert read_config(tmp_path)["front_on"] is True
-        assert instance._restart_job is not None
+        assert instance._restart_job is None
+        assert json.loads((tmp_path / "front.json").read_text(
+            encoding="utf-8"))["on"] is True
     finally:
         instance.destroy()
 
@@ -1054,4 +1058,23 @@ def test_version_label_survives_a_language_rebuild(tmp_path, monkeypatch):
         assert instance.version_label.cget("text") == "v1.2.1"
     finally:
         i18n.set_language("en")
+        instance.destroy()
+
+def test_live_settings_do_not_restart_the_engine_but_brightness_does(tmp_path):
+    class RunningSupervisor(FakeSupervisor):
+        def is_running(self):
+            return True
+
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    instance.supervisor = RunningSupervisor()
+    try:
+        instance.sat_var.set(2.0)
+        instance.zones_var.set(2)
+        instance.fps_var.set(25)
+        instance.min_bright_var.set(4)
+        assert instance._restart_job is None
+
+        instance.bright_var.set(50)
+        assert instance._restart_job is not None
+    finally:
         instance.destroy()

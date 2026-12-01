@@ -109,3 +109,9 @@ def test_save_front_sweeps_only_stale_temps(tmp_path):
     assert fresh.exists()                # свежий не трогаем
     assert json.loads(target.read_text(encoding="utf-8")) == {
         "bright": 50, "ct": 4000}
+
+def test_save_front_can_persist_power(tmp_path):
+    target = tmp_path / "front.json"
+    paths.save_front(target, 42, 4100, on=False)
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "bright": 42, "ct": 4100, "on": False}

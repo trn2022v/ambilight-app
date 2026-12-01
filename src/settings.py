@@ -53,6 +53,8 @@ class Settings:
 
     ip: str = ""
     fps: int = 30
+    fps_idle: int = 10
+    monitor: int = 1
     mode: str = "top"
     top: float = 0.15
     zones: int = 3
@@ -83,6 +85,8 @@ class Settings:
         return cls(
             ip=_as_str(data.get("ip"), default.ip),
             fps=_as_int(data.get("fps"), default.fps),
+            fps_idle=_as_int(data.get("fps_idle"), default.fps_idle),
+            monitor=_as_int(data.get("monitor"), default.monitor),
             mode=_as_str(data.get("mode"), default.mode),
             top=_as_float(data.get("top"), default.top),
             zones=_as_int(data.get("zones"), default.zones),
@@ -110,7 +114,8 @@ class Settings:
         Границы: ``zones`` 1–4 (2 и 4 сохраняются, без округления), ``bright``
         0–100, ``saturation`` 1.0–2.5, ``top`` 0.05–1.0, ``fps`` 5–60,
         ``min_bright`` 0–50, ``smooth_ms`` 20–1000, ``front_bright`` 1–100,
-        ``front_ct`` 2700–6500. Неизвестный режим — ``top``,
+        ``front_ct`` 2700–6500, ``fps_idle`` 2–30, ``monitor`` 1–8.
+        Неизвестный режим — ``top``,
         неизвестное поведение при выключении — ``rear``.
         """
         return replace(
@@ -120,6 +125,8 @@ class Settings:
             saturation=_clamp(self.saturation, 1.0, 2.5),
             top=_clamp(self.top, 0.05, 1.0),
             fps=_clamp(self.fps, 5, 60),
+            fps_idle=_clamp(self.fps_idle, 2, 30),
+            monitor=_clamp(self.monitor, 1, 8),
             min_bright=_clamp(self.min_bright, 0, 50),
             smooth_ms=_clamp(self.smooth_ms, 20, 1000),
             front_bright=_clamp(self.front_bright, 1, 100),

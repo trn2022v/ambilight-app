@@ -308,13 +308,14 @@ def test_read_front_handles_missing_broken_and_out_of_range(tmp_path):
     assert ambilight.read_front(path) is None
 
     path.write_text('{"bright": 0, "ct": 100}', encoding="utf-8")
-    assert ambilight.read_front(path) == (1, 2700)
+    assert ambilight.read_front(path) == (1, 2700, None)
 
     path.write_text('{"bright": 500, "ct": 9000}', encoding="utf-8")
-    assert ambilight.read_front(path) == (100, 6500)
+    assert ambilight.read_front(path) == (100, 6500, None)
 
-    path.write_text('{"bright": 61, "ct": 4100}', encoding="utf-8")
-    assert ambilight.read_front(path) == (61, 4100)
+    path.write_text('{"bright": 61, "ct": 4100, "on": false}',
+                    encoding="utf-8")
+    assert ambilight.read_front(path) == (61, 4100, False)
 
 
 class FakeSender:
