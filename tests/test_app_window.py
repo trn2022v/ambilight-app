@@ -1196,6 +1196,11 @@ def test_hotkey_pause_action_updates_the_tray_label(tmp_path, monkeypatch):
         instance.destroy()
 
 def test_window_height_covers_the_footer_after_every_reflow(tmp_path):
+    def descendants(widget):
+        for child in widget.winfo_children():
+            yield child
+            yield from descendants(child)
+
     instance = make_app(tmp_path, {"ip": "192.168.1.10"})
     try:
         instance.show()
@@ -1205,6 +1210,9 @@ def test_window_height_covers_the_footer_after_every_reflow(tmp_path):
         assert instance.root.winfo_height() >= instance.root.winfo_reqheight()
         assert instance.pause_button.winfo_ismapped()
         assert instance.diagnostics_button.winfo_ismapped()
+        collapsed_height = instance.root.winfo_height()
+        assert not any(w.winfo_class() == "TScrollbar"
+                       for w in descendants(instance.root))
 
         instance.language_buttons["en"].invoke()
         for _ in range(3):
@@ -1221,6 +1229,17 @@ def test_window_height_covers_the_footer_after_every_reflow(tmp_path):
         assert instance.root.winfo_height() >= instance.root.winfo_reqheight()
         assert instance.pause_button.winfo_ismapped()
         assert instance.diagnostics_button.winfo_ismapped()
+        rows = instance.advanced_frame.winfo_children()
+        assert len(rows) == 18
+        assert all(row.winfo_ismapped() for row in rows)
+        assert not any(w.winfo_class() == "TScrollbar"
+                       for w in descendants(instance.root))
+
+        instance.toggle_advanced()
+        for _ in range(3):
+            instance.root.update_idletasks()
+            instance.root.update()
+        assert instance.root.winfo_height() == collapsed_height
     finally:
         i18n.set_language("en")
         instance.destroy()

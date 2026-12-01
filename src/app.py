@@ -87,7 +87,6 @@ FRONT_RETRY_DELAY_MS = 30
 REDISCOVER_AFTER = 30.0
 WINDOW_WIDTH = 460
 WINDOW_HEIGHT = 540
-ADVANCED_HEIGHT = 64
 WORKAREA_FRACTION = 0.9
 ZONE_WRAP = WINDOW_WIDTH - 96
 ICON_PATH = Path(__file__).resolve().parent.parent / "assets" / "icon.ico"
@@ -131,7 +130,7 @@ class Card(tk.Canvas):
     так карточка выглядит скруглённой, а раскладка остаётся обычной сеткой.
     """
 
-    def __init__(self, parent, palette=PALETTE, radius=14, pad=8):
+    def __init__(self, parent, palette=PALETTE, radius=14, pad=7):
         super().__init__(parent, bg=palette["bg"], highlightthickness=0, bd=0,
                          width=1, height=1)
         self._palette = palette
@@ -538,7 +537,7 @@ class AmbilightApp:
             text: value for value, text in self._shutdown_to_text.items()}
 
         self.outer = tk.Frame(self.root, bg=PALETTE["bg"])
-        self.outer.grid(row=0, column=0, sticky="nsew", padx=14, pady=4)
+        self.outer.grid(row=0, column=0, sticky="nsew", padx=14, pady=2)
         self.outer.columnconfigure(0, weight=1)
         self.root.columnconfigure(0, weight=1)
 
@@ -562,7 +561,7 @@ class AmbilightApp:
 
         # --- карточка «Лампа» ---
         self.lamp_card = Card(self.outer)
-        self.lamp_card.grid(row=1, column=0, sticky="ew", pady=(0, 4))
+        self.lamp_card.grid(row=1, column=0, sticky="ew", pady=(0, 3))
         lamp = self.lamp_card.body
         lamp.columnconfigure(0, weight=1)
         self._card_title(lamp, i18n.tr("lamp_card"))
@@ -603,7 +602,7 @@ class AmbilightApp:
 
         # --- карточка «Подсветка» ---
         self.backlight_card = Card(self.outer)
-        self.backlight_card.grid(row=2, column=0, sticky="ew", pady=(0, 4))
+        self.backlight_card.grid(row=2, column=0, sticky="ew", pady=(0, 3))
         backlight = self.backlight_card.body
         backlight.columnconfigure(1, weight=1)
         self._card_title(backlight, i18n.tr("backlight"))
@@ -640,71 +639,61 @@ class AmbilightApp:
         self.advanced_button.grid(row=5, column=0, columnspan=3, sticky="w",
                                   pady=(2, 0))
 
-        self.advanced_canvas = tk.Canvas(
-            backlight, bg=PALETTE["card"], height=ADVANCED_HEIGHT,
-            highlightthickness=0, bd=0)
-        self.advanced_canvas.grid(row=6, column=0, columnspan=3,
-                                  sticky="ew", pady=(2, 0))
-        self.advanced_scroll = tk.Scrollbar(
-            backlight, orient="vertical", width=10, bd=0,
-            highlightthickness=0, bg=PALETTE["control"],
-            troughcolor=PALETTE["card"], activebackground=PALETTE["border"],
-            command=self.advanced_canvas.yview)
-        self.advanced_scroll.grid(row=6, column=3, sticky="ns")
-        self.advanced_canvas.configure(yscrollcommand=self.advanced_scroll.set)
-        self.advanced_frame = tk.Frame(self.advanced_canvas,
-                                       bg=PALETTE["card"])
-        self._advanced_window = self.advanced_canvas.create_window(
-            0, 0, anchor="nw", window=self.advanced_frame)
-        self.advanced_canvas.bind("<Configure>", self._resize_advanced)
-        self.advanced_frame.bind(
-            "<Configure>", lambda _event: self._sync_advanced())
-        self.advanced_canvas.bind("<MouseWheel>", self._scroll_advanced)
+        self.advanced_frame = tk.Frame(backlight, bg=PALETTE["card"])
+        self.advanced_frame.grid(row=6, column=0, columnspan=3,
+                                 sticky="ew", pady=(1, 0))
         self.mode_combo = self._combo(
             self.advanced_frame, 0, 0, i18n.tr("mode"), self.mode_var,
             ("top", "average", "edge"), 8)
         self._label(self.advanced_frame, i18n.tr("zones")).grid(
-            row=0, column=2, sticky="w", padx=(10, 4))
+            row=0, column=2, sticky="w", padx=(8, 2))
         self.zones_spin = ttk.Spinbox(
-            self.advanced_frame, from_=2, to=4, width=4,
+            self.advanced_frame, from_=2, to=4, width=3,
             textvariable=self.zones_var, style="Dark.TSpinbox")
         self.zones_spin.grid(row=0, column=3, sticky="w")
         self._label(self.advanced_frame, i18n.tr("fps")).grid(
-            row=0, column=4, sticky="w", padx=(10, 4))
+            row=0, column=4, sticky="w", padx=(8, 2))
         self.fps_spin = ttk.Spinbox(
-            self.advanced_frame, from_=5, to=60, width=4,
+            self.advanced_frame, from_=5, to=60, width=3,
             textvariable=self.fps_var, style="Dark.TSpinbox")
         self.fps_spin.grid(row=0, column=5, sticky="w")
-
-        self._label(self.advanced_frame, i18n.tr("min_bright")).grid(
-            row=1, column=0, sticky="w", pady=(2, 0))
-        self.min_bright_spin = ttk.Spinbox(
-            self.advanced_frame, from_=0, to=50, width=4,
-            textvariable=self.min_bright_var, style="Dark.TSpinbox")
-        self.min_bright_spin.grid(row=1, column=1, sticky="w", pady=(2, 0))
-        self._label(self.advanced_frame, i18n.tr("shutdown")).grid(
-            row=1, column=2, columnspan=2, sticky="w", pady=(6, 0),
-            padx=(10, 0))
-        self.shutdown_combo = ttk.Combobox(
-            self.advanced_frame, textvariable=self.shutdown_var,
-            values=(self._shutdown_to_text["all"],
-                    self._shutdown_to_text["rear"]),
-            state="readonly", width=14, style="Dark.TCombobox")
-        self.shutdown_combo.grid(row=1, column=4, columnspan=2, sticky="w",
-                                 pady=(2, 0))
-        self.shutdown_var.set(self._shutdown_to_text.get(
-            self.settings.shutdown, self._shutdown_to_text["rear"]))
-
         self._label(self.advanced_frame, i18n.tr("monitor")).grid(
-            row=2, column=0, sticky="w", pady=(2, 0))
+            row=0, column=6, sticky="w", padx=(8, 2))
         self.monitor_combo = ttk.Combobox(
             self.advanced_frame, textvariable=self.monitor_var,
             values=self._monitor_choices(), state="readonly", width=24,
             style="Dark.TCombobox")
-        self.monitor_combo.grid(row=2, column=1, columnspan=3, sticky="w",
-                                pady=(2, 0))
+        self.monitor_combo.grid(row=0, column=7, sticky="w")
         self.monitor_combo.bind("<<ComboboxSelected>>", self._on_change)
         self.monitor_var.set(self._monitor_label_for(self.settings.monitor))
+
+        self._label(self.advanced_frame, i18n.tr("min_bright")).grid(
+            row=1, column=0, sticky="w", pady=(1, 0))
+        self.min_bright_spin = ttk.Spinbox(
+            self.advanced_frame, from_=0, to=50, width=3,
+            textvariable=self.min_bright_var, style="Dark.TSpinbox")
+        self.min_bright_spin.grid(row=1, column=1, sticky="w", pady=(1, 0))
+        self._label(self.advanced_frame, i18n.tr("shutdown")).grid(
+            row=1, column=2, sticky="w", padx=(8, 2), pady=(1, 0))
+        self.shutdown_combo = ttk.Combobox(
+            self.advanced_frame, textvariable=self.shutdown_var,
+            values=(self._shutdown_to_text["all"],
+                    self._shutdown_to_text["rear"]),
+            state="readonly", width=12, style="Dark.TCombobox")
+        self.shutdown_combo.grid(row=1, column=3, columnspan=2, sticky="w",
+                                 pady=(1, 0))
+        self.shutdown_var.set(self._shutdown_to_text.get(
+            self.settings.shutdown, self._shutdown_to_text["rear"]))
+        self.check_updates_check = tk.Checkbutton(
+            self.advanced_frame, text=i18n.tr("check_updates"),
+            variable=self.check_updates_var, command=self._on_change,
+            bg=PALETTE["card"], fg=PALETTE["text"],
+            activebackground=PALETTE["card"],
+            activeforeground=PALETTE["text"],
+            selectcolor=PALETTE["control"], highlightthickness=0, bd=0,
+            font=_font(9))
+        self.check_updates_check.grid(row=1, column=5, columnspan=3,
+                                      sticky="w", padx=(8, 0), pady=(1, 0))
 
         self.schedule_check = tk.Checkbutton(
             self.advanced_frame, text=i18n.tr("schedule"),
@@ -714,47 +703,34 @@ class AmbilightApp:
             activeforeground=PALETTE["text"],
             selectcolor=PALETTE["control"], highlightthickness=0, bd=0,
             font=_font(9))
-        self.schedule_check.grid(row=3, column=0, sticky="w", pady=(2, 0))
+        self.schedule_check.grid(row=2, column=0, columnspan=2, sticky="w",
+                                 pady=(1, 0))
         self._label(self.advanced_frame, i18n.tr("schedule_off")).grid(
-            row=3, column=1, sticky="w", padx=(4, 4), pady=(2, 0))
+            row=2, column=2, sticky="w", padx=(8, 2), pady=(1, 0))
         self.schedule_off_entry = ttk.Entry(
             self.advanced_frame, textvariable=self.schedule_off_var,
-            width=6, style="Dark.TEntry")
-        self.schedule_off_entry.grid(row=3, column=2, sticky="w",
-                                     pady=(2, 0))
+            width=5, style="Dark.TEntry")
+        self.schedule_off_entry.grid(row=2, column=3, sticky="w",
+                                     pady=(1, 0))
         self._label(self.advanced_frame, i18n.tr("schedule_on")).grid(
-            row=3, column=3, sticky="w", padx=(8, 4), pady=(2, 0))
+            row=2, column=4, sticky="w", padx=(8, 2), pady=(1, 0))
         self.schedule_on_entry = ttk.Entry(
             self.advanced_frame, textvariable=self.schedule_on_var,
-            width=6, style="Dark.TEntry")
-        self.schedule_on_entry.grid(row=3, column=4, sticky="w",
-                                    pady=(2, 0))
+            width=5, style="Dark.TEntry")
+        self.schedule_on_entry.grid(row=2, column=5, sticky="w",
+                                    pady=(1, 0))
         for entry in (self.schedule_off_entry, self.schedule_on_entry):
             entry.bind("<FocusOut>", self._on_change)
             entry.bind("<Return>", self._on_change)
 
-        self.check_updates_check = tk.Checkbutton(
-            self.advanced_frame, text=i18n.tr("check_updates"),
-            variable=self.check_updates_var, command=self._on_change,
-            bg=PALETTE["card"], fg=PALETTE["text"],
-            activebackground=PALETTE["card"],
-            activeforeground=PALETTE["text"],
-            selectcolor=PALETTE["control"], highlightthickness=0, bd=0,
-            font=_font(9))
-        self.check_updates_check.grid(row=4, column=0, columnspan=4,
-                                      sticky="w", pady=(2, 0))
         self._sync_schedule_entries()
-        for child in self.advanced_frame.winfo_children():
-            child.bind("<MouseWheel>", self._scroll_advanced)
-        self._sync_advanced()
         if not self._advanced_visible:
-            self.advanced_canvas.grid_remove()
-            self.advanced_scroll.grid_remove()
+            self.advanced_frame.grid_remove()
         self._bind_advanced()
 
         # --- карточка «Свет» ---
         self.light_card = Card(self.outer)
-        self.light_card.grid(row=3, column=0, sticky="ew", pady=(0, 4))
+        self.light_card.grid(row=3, column=0, sticky="ew", pady=(0, 3))
         light = self.light_card.body
         light.columnconfigure(1, weight=1)
         self.light_title_label = self._label(light, i18n.tr("light"),
@@ -1210,9 +1186,7 @@ class AmbilightApp:
             if restart:
                 self.restart_button.grid()
             if advanced:
-                self.advanced_canvas.grid()
-                self.advanced_scroll.grid()
-                self._sync_advanced()
+                self.advanced_frame.grid()
                 self.advanced_button.configure(
                     text="▾ " + i18n.tr("advanced"))
         finally:
@@ -1892,43 +1866,12 @@ class AmbilightApp:
     def toggle_advanced(self) -> None:
         self._advanced_visible = not self._advanced_visible
         if self._advanced_visible:
-            self.advanced_canvas.grid()
-            self.advanced_scroll.grid()
-            self._sync_advanced()
+            self.advanced_frame.grid()
             self.advanced_button.configure(text="▾ " + i18n.tr("advanced"))
         else:
-            self.advanced_canvas.grid_remove()
-            self.advanced_scroll.grid_remove()
+            self.advanced_frame.grid_remove()
             self.advanced_button.configure(text="▸ " + i18n.tr("advanced"))
         self._fit_size()
-
-    def _resize_advanced(self, event) -> None:
-        try:
-            self.advanced_canvas.itemconfigure(
-                self._advanced_window, width=max(1, event.width))
-        except tk.TclError:
-            pass
-        self._sync_advanced()
-
-    def _sync_advanced(self) -> None:
-        if not hasattr(self, "advanced_canvas"):
-            return
-        try:
-            self.advanced_frame.update_idletasks()
-            width = max(1, self.advanced_canvas.winfo_width())
-            height = max(1, self.advanced_frame.winfo_reqheight())
-            self.advanced_canvas.configure(
-                scrollregion=(0, 0, width, height),
-                height=ADVANCED_HEIGHT)
-        except tk.TclError:
-            pass
-
-    def _scroll_advanced(self, event) -> None:
-        try:
-            self.advanced_canvas.yview_scroll(
-                int(-event.delta / 120) or -1, "units")
-        except (tk.TclError, AttributeError):
-            pass
 
     def _fit_size(self) -> None:
         """Подогнать окно под реальный запрос содержимого.
