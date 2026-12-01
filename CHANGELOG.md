@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.1] - 2026-12-01
+
+### Fixed
+
+- The window could be shorter than its own content, hiding the footer row —
+  «Пауза», «Диагностика» and the autostart checkbox were cut off at the bottom
+  edge (most visible at 125 % scaling). The window now measures its content
+  after layout and clamps itself to 90 % of the screen.
 ## [1.3.0] - 2026-12-01
 
 ### Added
