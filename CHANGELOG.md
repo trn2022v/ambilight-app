@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-01
+
+### Added
+
+- **Monitor selection** — the app can follow a specific screen instead of
+  always the primary one.
+- **Schedule** — turn the backlight off and on at chosen times, including
+  windows that cross midnight.
+- **Global hotkey** `Ctrl+Alt+P` toggles pause from anywhere.
+- **Update check** — once a day the app compares itself with the latest GitHub
+  release and shows a muted link when a newer version exists.
+- **Diagnostics** — one button with the version, config and log paths, the live
+  engine status, and a copy-to-clipboard.
+
+### Changed
+
+- **Adaptive frame rate**: the engine captures at `fps_idle` (default 10)
+  while the picture is still and returns to `fps` on the first real change.
+  Measured on an idle desktop: 6.8 % → **1.9 %** of one core.
+- **Live settings**: saturation, zones, strip, mode, brightness limits,
+  smoothing, frame rates and monitor apply without restarting the engine.
+- **Front light without a restart**: brightness, temperature and on/off now
+  re-open the UDP session in place instead of restarting the whole engine.
 ## [1.2.1] - 2026-12-01
 
 ### Added
