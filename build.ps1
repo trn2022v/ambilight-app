@@ -53,7 +53,15 @@ if ($Version) {
     $content = $content -replace "'ProductVersion', '\d+\.\d+\.\d+\.\d+'", "'ProductVersion', '$clean.0'"
     $versionFile = Join-Path $PSScriptRoot "version.generated.txt"
     Set-Content -LiteralPath $versionFile -Value $content -Encoding UTF8 -NoNewline
+    # Версия для окна: обычный python-модуль, без BOM и лишнего перевода строки.
+    $versionPy = Join-Path $PSScriptRoot "src\_version.py"
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($versionPy, "VERSION = `"$clean`"", $utf8)
     Write-Host "Version resource: $clean"
+} else {
+    # Не оставляем версию от прошлой сборки: без -Version окно показывает dev.
+    $versionPy = Join-Path $PSScriptRoot "src\_version.py"
+    Remove-Item -LiteralPath $versionPy -ErrorAction SilentlyContinue
 }
 
 $python = Join-Path $Venv "Scripts\python.exe"

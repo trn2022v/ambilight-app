@@ -1025,3 +1025,33 @@ def test_main_light_toggle_flips_saves_and_restarts(tmp_path):
         assert instance._restart_job is not None
     finally:
         instance.destroy()
+
+def test_version_label_shows_dev_without_a_build_version(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_module, "APP_VERSION", "dev")
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    try:
+        assert instance.version_label.cget("text") == "dev"
+    finally:
+        instance.destroy()
+
+
+def test_version_label_shows_the_build_version(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_module, "APP_VERSION", "1.2.1")
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    try:
+        assert instance.version_label.cget("text") == "v1.2.1"
+    finally:
+        instance.destroy()
+
+
+def test_version_label_survives_a_language_rebuild(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_module, "APP_VERSION", "1.2.1")
+    instance = make_app(tmp_path, {"ip": "192.168.1.10", "language": "ru"})
+    try:
+        old = instance.version_label
+        instance.language_buttons["en"].invoke()
+        assert instance.version_label is not old
+        assert instance.version_label.cget("text") == "v1.2.1"
+    finally:
+        i18n.set_language("en")
+        instance.destroy()

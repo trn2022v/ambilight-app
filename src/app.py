@@ -28,6 +28,17 @@ import single
 from settings import Settings
 from supervisor import Supervisor
 
+try:
+    from _version import VERSION as APP_VERSION
+except ImportError:
+    APP_VERSION = "dev"
+
+
+def version_text() -> str:
+    """``dev`` без префикса; собранная версия — ``v1.2.1``."""
+    version = str(APP_VERSION).strip().lstrip("vV")
+    return "dev" if not version or version == "dev" else "v" + version
+
 STATUS_INTERVAL_MS = 2000
 DISCOVER_DELAY_MS = 1500
 DISCOVER_POLL_MS = 200
@@ -81,7 +92,7 @@ class Card(tk.Canvas):
     так карточка выглядит скруглённой, а раскладка остаётся обычной сеткой.
     """
 
-    def __init__(self, parent, palette=PALETTE, radius=14, pad=10):
+    def __init__(self, parent, palette=PALETTE, radius=14, pad=8):
         super().__init__(parent, bg=palette["bg"], highlightthickness=0, bd=0,
                          width=1, height=1)
         self._palette = palette
@@ -442,7 +453,7 @@ class AmbilightApp:
     def _card_title(self, body, text: str):
         title = self._label(body, text, size=10, bold=True)
         title.grid(row=0, column=0, columnspan=3, sticky="w",
-                   pady=(0, 6))
+                   pady=(0, 4))
         return title
 
     def _build_widgets(self) -> None:
@@ -454,12 +465,12 @@ class AmbilightApp:
             text: value for value, text in self._shutdown_to_text.items()}
 
         self.outer = tk.Frame(self.root, bg=PALETTE["bg"])
-        self.outer.grid(row=0, column=0, sticky="nsew", padx=14, pady=6)
+        self.outer.grid(row=0, column=0, sticky="nsew", padx=14, pady=4)
         self.outer.columnconfigure(0, weight=1)
         self.root.columnconfigure(0, weight=1)
 
         header = tk.Frame(self.outer, bg=PALETTE["bg"])
-        header.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 4))
         header.columnconfigure(0, weight=1)
         self._label(header, i18n.tr("app_title"), size=15, bold=True).grid(
             row=0, column=0, sticky="w")
@@ -478,7 +489,7 @@ class AmbilightApp:
 
         # --- карточка «Лампа» ---
         self.lamp_card = Card(self.outer)
-        self.lamp_card.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        self.lamp_card.grid(row=1, column=0, sticky="ew", pady=(0, 4))
         lamp = self.lamp_card.body
         lamp.columnconfigure(0, weight=1)
         self._card_title(lamp, i18n.tr("lamp_card"))
@@ -519,7 +530,7 @@ class AmbilightApp:
 
         # --- карточка «Подсветка» ---
         self.backlight_card = Card(self.outer)
-        self.backlight_card.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        self.backlight_card.grid(row=2, column=0, sticky="ew", pady=(0, 4))
         backlight = self.backlight_card.body
         backlight.columnconfigure(1, weight=1)
         self._card_title(backlight, i18n.tr("backlight"))
@@ -599,16 +610,16 @@ class AmbilightApp:
 
         # --- карточка «Свет» ---
         self.light_card = Card(self.outer)
-        self.light_card.grid(row=3, column=0, sticky="ew", pady=(0, 6))
+        self.light_card.grid(row=3, column=0, sticky="ew", pady=(0, 4))
         light = self.light_card.body
         light.columnconfigure(1, weight=1)
         self.light_title_label = self._label(light, i18n.tr("light"),
                                              size=10, bold=True)
         self.light_title_label.grid(row=0, column=0, columnspan=2,
-                                    sticky="w", pady=(0, 6))
+                                    sticky="w", pady=(0, 4))
         self.front_on_button = ttk.Button(
             light, style="Card.TButton", command=self._toggle_front_on)
-        self.front_on_button.grid(row=0, column=2, sticky="e", pady=(0, 6))
+        self.front_on_button.grid(row=0, column=2, sticky="e", pady=(0, 4))
         self._update_front_on_button()
         self.front_bright_scale = self._scale_row(
             light, 1, i18n.tr("front_brightness"), self.front_bright_var,
@@ -620,7 +631,7 @@ class AmbilightApp:
         self.hint_label = self._label(
             self.outer, variable=self.hint_var, fg=PALETTE["muted"],
             size=8, wraplength=WINDOW_WIDTH - 64)
-        self.hint_label.grid(row=4, column=0, sticky="ew", pady=(0, 6))
+        self.hint_label.grid(row=4, column=0, sticky="ew", pady=(0, 4))
         self.hint_label.grid_remove()
 
         bottom = tk.Frame(self.outer, bg=PALETTE["bg"])
@@ -636,6 +647,10 @@ class AmbilightApp:
             activeforeground=PALETTE["text"], selectcolor=PALETTE["control"],
             highlightthickness=0, bd=0, font=_font(9))
         self.autostart_check.grid(row=0, column=1, sticky="e")
+
+        self.version_label = self._label(
+            self.outer, version_text(), size=7, fg=PALETTE["muted"])
+        self.version_label.grid(row=6, column=0, sticky="e")
 
     def _paint_choice(self, widget, selected: bool) -> None:
         """Пилюля-переключатель: выбранная — акцентная с тёмным текстом."""
