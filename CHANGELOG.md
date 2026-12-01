@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-01
+
+### Fixed
+
+- The engine no longer crashes when the screen cannot be captured — a locked
+  session, a switched-off display, or starting at logon before the desktop
+  exists used to raise BitBlt: file not found and pop a modal error box. The
+  frame is now skipped, the status line says "screen unavailable" after ten
+  seconds, and everything resumes on the first successful capture.
+- Front light: brightness and colour temperature are applied reliably. The lamp
+  drops a command that arrives mid-frame, and it rate-limits new TCP
+  connections, so the engine now keeps one persistent connection and confirms
+  each command by reading the value back, retrying once.
 ## [1.1.0] - 2026-12-01
 
 The window is now dark and card-based, and the lamp's front light finally has
