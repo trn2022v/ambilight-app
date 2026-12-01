@@ -19,6 +19,7 @@ import traceback
 
 import mss
 import numpy as np
+from mss.exception import ScreenShotError
 
 import paths
 
@@ -42,6 +43,10 @@ FRONT_BRIGHT_RANGE = (1, 100)
 FRONT_CT_RANGE = (2700, 6500)
 # Проверка после команды: свойство и допустимое расхождение.
 FRONT_READBACK = {"set_bright": ("bright", 0), "set_ct_abx": ("ct", 100)}
+
+# Заблокированный/выключенный рабочий стол: ждём до 10 с, но движок живёт.
+SCREEN_ERROR_AFTER = 10.0
+SCREEN_UNAVAILABLE = "экран недоступен"
 
 
 try:  # when started in background stdout may be cp1251 or absent
@@ -638,7 +643,13 @@ def grab_zones(sct, monitor, mode, top_frac, zones):
         _PLAN_CACHE[key] = plan
     region, rects = plan
 
-    shot = sct.grab(region)
+    try:
+        shot = sct.grab(region)
+    except (ScreenShotError, OSError):
+        # Нет рабочего стола: сессия заблокирована, экран выключен или
+        # приложение стартовало до появления десктопа. Это штатное
+        # состояние, а не падение движка — кадр пропускаем.
+        return None
     arr = np.frombuffer(shot.raw, dtype=np.uint8).reshape(shot.height, shot.width, 4)
     small = arr[::8, ::8]
 
@@ -1250,10 +1261,15 @@ def main():
     if args.probe:
         try:
             with mss.MSS() as sct:
-                cols, lums = grab_zones(sct, sct.monitors[1], args.mode, args.top, args.zones)
+                got = grab_zones(sct, sct.monitors[1], args.mode, args.top,
+                                 args.zones)
         except Exception as exc:
             _say("захват экрана недоступен: %s" % (str(exc) or exc.__class__.__name__))
             return 1
+        if got is None:
+            _say("захват экрана недоступен: %s" % SCREEN_UNAVAILABLE)
+            return 1
+        cols, lums = got
         area = f"верхние {args.top*100:.0f} %" if args.mode == "top" else args.mode
         _say(f"площадь: {area}, зон: {len(cols)}")
         for i, (c, l) in enumerate(zip(cols, lums), 1):
@@ -1436,18 +1452,53 @@ def main():
 
         emit_status(force=True)
 
-        try:
-            screen = mss.MSS()
-        except Exception as exc:
-            if not args.seconds:
-                raise
-            # CI-раннер без рабочего стола: проверяем контракт status.json,
-            # а не наличие экрана — релиз не должен падать из-за этого.
-            _say("захват экрана недоступен: %s" % (str(exc) or exc.__class__.__name__))
-            finish_status()
-            return 0
+        screen = None
+        monitor = None
+        screen_failed_at = None
+
+        def screen_failed(now):
+            """Первая ошибка захвата: после ~10 с показать причину в статусе."""
+            nonlocal screen_failed_at, error_text
+            if screen_failed_at is None:
+                screen_failed_at = now
+            if (now - screen_failed_at >= SCREEN_ERROR_AFTER
+                    and error_text != SCREEN_UNAVAILABLE):
+                error_text = SCREEN_UNAVAILABLE
+                _say("захват экрана недоступен — жду рабочий стол")
+                emit_status(force=True)
+
+        def screen_ok():
+            """Захват снова работает: снять ошибку экрана, не трогая чужие."""
+            nonlocal screen_failed_at, error_text
+            if screen_failed_at is not None:
+                screen_failed_at = None
+                if error_text == SCREEN_UNAVAILABLE:
+                    error_text = ""
+                    emit_status(force=True)
+
+        while screen is None:
+            if args.seconds and time.time() - started > args.seconds:
+                finish_status()
+                return 0
+            if _shutting_down or os.path.exists(stop_flag):
+                finish_status()
+                return 0
+            candidate = None
+            try:
+                candidate = mss.MSS()
+                monitor = candidate.monitors[1]
+                screen = candidate
+            except Exception:
+                screen_failed(time.time())
+                try:
+                    if candidate is not None:
+                        candidate.close()
+                except Exception:
+                    pass
+                time.sleep(0.5)
+        screen_ok()
+
         with screen as sct:
-            monitor = sct.monitors[1]
             while True:
                 if args.seconds and time.time() - started > args.seconds:
                     break
@@ -1455,14 +1506,17 @@ def main():
                     break
 
                 try:
-                    got = grab_zones(sct, monitor, args.mode, args.top, args.zones)
-                except Exception as exc:
-                    if not args.seconds:
-                        raise
-                    error_text = str(exc) or exc.__class__.__name__
-                    _say("захват экрана недоступен: %s" % error_text)
-                    finish_status()
-                    return 0
+                    got = grab_zones(sct, monitor, args.mode, args.top,
+                                     args.zones)
+                except Exception:
+                    # любая осечка захвата — пропуск кадра, не падение
+                    got = None
+                if got is None:
+                    screen_failed(time.time())
+                    time.sleep(0.5)
+                    next_tick = time.perf_counter()
+                    continue
+                screen_ok()
                 cols = [[*c] for c in got[0]]
                 lums = [float(x) for x in got[1]]
                 now = time.perf_counter()
