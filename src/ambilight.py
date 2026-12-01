@@ -48,6 +48,9 @@ FRONT_READBACK = {"set_bright": ("bright", 0), "set_ct_abx": ("ct", 100)}
 SCREEN_ERROR_AFTER = 10.0
 SCREEN_UNAVAILABLE = "экран недоступен"
 
+# Насколько крупным должен быть визуальный скачок, чтобы разбудить fps_idle.
+PACING_WAKE_DELTA = 128
+
 
 try:  # when started in background stdout may be cp1251 or absent
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1751,6 +1754,7 @@ def main():
 
                 # по TCP квота ~60 команд в минуту, поэтому резерв — кадр в 1.5 с
                 frame_changed = False
+                change_delta = 0
                 hold_segments = (live["zones"] > 1 and wall < front_hold_until
                                  and front.seen and not front.applied())
                 can_send = (udp.token is not None or (wall - tcp_last >= 1.5))
@@ -1791,6 +1795,7 @@ def main():
                                         last_color = None
                                         dark = True
                                         frame_changed = True
+                                        change_delta = 255
                             else:
                                 if dark:
                                     dark = False
@@ -1801,12 +1806,17 @@ def main():
                                 # на статичном экране поток замолкает и физическая
                                 # крутилка на лампе снова работает (прошивка
                                 # игнорирует ввод, пока в неё льётся поток)
+                                delta = (max((abs(a - b)
+                                              for ca, cb in zip(cols, last_segments)
+                                              for a, b in zip(ca, cb)),
+                                             default=0)
+                                         if last_segments is not None else 0)
                                 changed = (last_segments is None
                                            or wall - last_seg_send > 20.0
-                                           or any(abs(a - b) > 8
-                                                  for ca, cb in zip(cols, last_segments)
-                                                  for a, b in zip(ca, cb)))
+                                           or delta > 8)
                                 frame_changed = changed
+                                change_delta = (255 if last_segments is None
+                                                else delta)
                                 if not changed:
                                     ok = True
                                 elif udp.token:
@@ -1838,9 +1848,18 @@ def main():
                                         last_color = lvl
                         else:
                             c = clamp(smooth[0])
-                            if last_color is None or max(abs(x - y) for x, y in zip(c, last_color)) > 2 or \
+                            delta = (max(abs(x - y) for x, y in zip(c, last_color))
+                                     if last_color is not None else 0)
+                            if last_color is None or delta > 2 or \
                                     abs(lvl - (last_color[3] if len(last_color) > 3 else lvl)) > 6:
                                 frame_changed = True
+                                if last_color is None:
+                                    change_delta = 255
+                                else:
+                                    level_delta = abs(
+                                        lvl - (last_color[3]
+                                               if len(last_color) > 3 else lvl))
+                                    change_delta = max(delta, level_delta * 2)
                                 if udp.token:
                                     ok = udp.frame(c[0], c[1], c[2], lvl)
                                 else:
@@ -1857,7 +1876,10 @@ def main():
                         tcp_last = wall
 
                 if frame_changed:
-                    last_change_at = wall
+                    now_ts = time.time()
+                    was_idle = (now_ts - last_change_at) > 1.5
+                    if not was_idle or change_delta >= PACING_WAKE_DELTA:
+                        last_change_at = wall
                 idle_now = (time.time() - last_change_at) > 1.5
                 target_fps = live["fps_idle"] if idle_now else live["fps"]
                 frame_delay = 1.0 / max(1.0, float(target_fps))

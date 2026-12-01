@@ -242,3 +242,26 @@ def test_front_change_reopens_before_segments(engine_module, monkeypatch,
     assert methods.index("set_ct_abx") < methods.index("set_segment_rgb")
     resume_at = after[methods.index("set_segment_rgb")][0]
     assert resume_at - reopen_at <= 1.8
+
+def test_small_periodic_noise_does_not_reset_idle(engine_module, monkeypatch,
+                                                  tmp_path):
+    """Живой рабочий стол мигает мелочью: она не должна держать 30 fps."""
+    engine = engine_module
+    cfg = tmp_path / "config.json"
+    write_config(cfg, zones=3, fps=30, fps_idle=2)
+    times = []
+    start_at = time.monotonic()
+
+    def grab(_sct, _monitor, _mode, _top, zones):
+        elapsed = time.monotonic() - start_at
+        times.append(elapsed)
+        # Небольшое изменение (12 на канал) раз в 0.4 с: сегмент уходит,
+        # но это не смена сцены и будить fps не должно.
+        shade = 112 if int(elapsed / 0.4) % 2 else 100
+        color = [shade, 50, 50]
+        return ([color for _ in range(zones)], [100.0 for _ in range(zones)])
+
+    assert start(engine, monkeypatch, tmp_path, 5.0, grab) == 0
+    late = [t for t in times if 2.5 <= t < 4.8]
+    # При 2 fps это 2-4 кадра в секунду; при сбросе idle было бы ~30.
+    assert len(late) <= 12, (len(late), late)
