@@ -70,6 +70,9 @@ class Settings:
     front_bright: int = 60
     front_ct: int = 4000
     front_on: bool = True
+    schedule_on: str = ""
+    schedule_off: str = ""
+    check_updates: bool = True
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object] | None) -> "Settings":
@@ -102,6 +105,10 @@ class Settings:
             front_bright=_as_int(data.get("front_bright"), default.front_bright),
             front_ct=_as_int(data.get("front_ct"), default.front_ct),
             front_on=_as_bool(data.get("front_on"), default.front_on),
+            schedule_on=_as_str(data.get("schedule_on"), default.schedule_on),
+            schedule_off=_as_str(data.get("schedule_off"), default.schedule_off),
+            check_updates=_as_bool(data.get("check_updates"),
+                                   default.check_updates),
         )
 
     def to_dict(self) -> dict:

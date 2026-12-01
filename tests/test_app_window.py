@@ -1078,3 +1078,119 @@ def test_live_settings_do_not_restart_the_engine_but_brightness_does(tmp_path):
         assert instance._restart_job is not None
     finally:
         instance.destroy()
+
+def test_monitor_labels_are_numbered_and_mark_the_primary():
+    i18n.set_language("en")
+    labels = app_module.monitor_choices([
+        {"width": 2560, "height": 1440},
+        {"width": 1920, "height": 1080},
+    ])
+    assert labels == {
+        "1 — 2560×1440 (primary)": 1,
+        "2 — 1920×1080": 2,
+    }
+    i18n.set_language("ru")
+    ru = app_module.monitor_choices([{"width": 800, "height": 600}])
+    assert list(ru) == ["1 — 800×600 (основной)"]
+
+
+def test_selecting_a_monitor_updates_config_without_restart(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10", "monitor": 1})
+    try:
+        labels = {"1 — 100×100 (primary)": 1, "2 — 200×200": 2}
+        instance._monitor_labels = labels
+        instance.monitor_combo.configure(values=list(labels))
+        instance.monitor_var.set("2 — 200×200")
+        instance._on_change()
+        instance._flush_save()
+        assert read_config(tmp_path)["monitor"] == 2
+        assert instance._restart_job is None
+    finally:
+        instance.destroy()
+
+
+def test_pause_action_from_the_queue_updates_state_and_label(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10", "paused": False})
+    try:
+        instance._actions.put("pause")
+        instance._drain_actions()
+        assert instance.settings.paused is True
+        assert instance.pause_button.cget("text") == i18n.tr("resume")
+
+        instance._actions.put("pause")
+        instance._drain_actions()
+        assert instance.settings.paused is False
+    finally:
+        instance.destroy()
+
+
+def test_diagnostics_payload_contains_version_paths_and_status(tmp_path,
+                                                              monkeypatch):
+    monkeypatch.setattr(app_module, "APP_VERSION", "1.3.0")
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    instance.supervisor = FakeSupervisor()
+    try:
+        text = instance.diagnostics_payload()
+        assert "v1.3.0" in text
+        assert str(instance.config_path) in text
+        assert str(instance.log_path) in text
+        assert "stopped" in text
+    finally:
+        instance.destroy()
+
+
+def test_diagnostics_dialog_builds_and_closes(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    try:
+        instance.show_diagnostics()
+        assert instance._diagnostics_window is not None
+        instance._diagnostics_window.destroy()
+    finally:
+        instance.destroy()
+
+
+def test_failed_update_fetch_shows_nothing(tmp_path, monkeypatch):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    monkeypatch.setattr(app_module.updates, "fetch_latest", lambda: None)
+    try:
+        instance._check_updates_worker()
+        assert instance.update_var.get() == ""
+    finally:
+        instance.destroy()
+
+def test_schedule_and_update_checkbox_are_saved_without_restart(tmp_path):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10"})
+    try:
+        instance.schedule_var.set(True)
+        instance.schedule_off_var.set("23:30")
+        instance.schedule_on_var.set("07:00")
+        instance._on_change()
+        instance._flush_save()
+        assert read_config(tmp_path)["schedule_off"] == "23:30"
+        assert read_config(tmp_path)["schedule_on"] == "07:00"
+
+        instance.check_updates_var.set(False)
+        instance._on_change()
+        instance._flush_save()
+        assert read_config(tmp_path)["check_updates"] is False
+        assert instance._restart_job is None
+    finally:
+        instance.destroy()
+
+def test_hotkey_pause_action_updates_the_tray_label(tmp_path, monkeypatch):
+    instance = make_app(tmp_path, {"ip": "192.168.1.10", "paused": False})
+    menu_items = []
+    stopped = []
+    _install_fake_tray(monkeypatch, menu_items, stopped)
+    monkeypatch.setattr(instance, "_tray_image", lambda: object())
+    try:
+        assert instance._start_tray() is True
+        pause_item = menu_items[1]
+        assert pause_item.text(None) == i18n.tr("pause")
+
+        instance._actions.put("pause")       # так делает горячая клавиша
+        instance._drain_actions()
+        assert instance.settings.paused is True
+        assert pause_item.text(None) == i18n.tr("resume")
+    finally:
+        instance.destroy()

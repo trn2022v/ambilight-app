@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+from datetime import datetime
 from pathlib import Path
 from tkinter import ttk
 
@@ -23,8 +24,12 @@ import autostart
 import discover
 import i18n
 import migrate
+import mss
 import paths
+import schedule
 import single
+import updates
+from hotkey import Hotkey
 from settings import Settings
 from supervisor import Supervisor
 
@@ -36,8 +41,40 @@ except ImportError:
 
 def version_text() -> str:
     """``dev`` без префикса; собранная версия — ``v1.2.1``."""
-    version = str(APP_VERSION).strip().lstrip("vV")
+    return version_display(APP_VERSION)
+
+
+def version_display(value: object) -> str:
+    version = str(value).strip().lstrip("vV")
     return "dev" if not version or version == "dev" else "v" + version
+
+
+def monitor_choices(monitors: list[dict]) -> dict[str, int]:
+    """Подписи для комбобокса мониторов; 1 — основной."""
+    result: dict[str, int] = {}
+    for index, monitor in enumerate(monitors, 1):
+        width = monitor.get("width", "?")
+        height = monitor.get("height", "?")
+        label = f"{index} — {width}×{height}"
+        if index == 1:
+            label += f" ({i18n.tr('primary')})"
+        result[label] = index
+    return result
+
+
+def diagnostics_text(app_version: str, config_path, log_path,
+                     status: dict | None) -> str:
+    """Текст модального окна диагностики — без Tk, чтобы тестировать."""
+    lines = [
+        f"Ambilight {version_display(app_version)}",
+        f"Config: {config_path}",
+        f"Log: {log_path}",
+        "",
+        "status.json:",
+        json.dumps(status or {}, ensure_ascii=False, indent=2,
+                   sort_keys=True),
+    ]
+    return "\n".join(lines)
 
 STATUS_INTERVAL_MS = 2000
 DISCOVER_DELAY_MS = 1500
@@ -50,6 +87,7 @@ FRONT_RETRY_DELAY_MS = 30
 REDISCOVER_AFTER = 30.0
 WINDOW_WIDTH = 460
 WINDOW_HEIGHT = 540
+ADVANCED_HEIGHT = 64
 ZONE_WRAP = WINDOW_WIDTH - 96
 ICON_PATH = Path(__file__).resolve().parent.parent / "assets" / "icon.ico"
 
@@ -347,6 +385,7 @@ class AmbilightApp:
         self._status_job: str | None = None
         self._actions_job: str | None = None
         self._save_job: str | None = None
+        self._schedule_job: str | None = None
         self._front_job: str | None = None
         self._front_retry_job: str | None = None
         self._error: str | None = None
@@ -360,6 +399,8 @@ class AmbilightApp:
         self._discovery_result: tuple[list[discover.Lamp], str | None] = ([], None)
         self._actions: queue.Queue[object] = queue.Queue()
         self._tray_icon = None
+        self._hotkey = None
+        self._diagnostics_window = None
         self._restart_running = False
         self._restart_pending = False
         self._clock = time.monotonic
@@ -384,6 +425,15 @@ class AmbilightApp:
         self.front_ct_var = tk.IntVar(value=self.settings.front_ct)
         self.front_ct_value_var = tk.StringVar()
         self.front_on_var = tk.BooleanVar(value=self.settings.front_on)
+        self.monitor_var = tk.StringVar()
+        self.schedule_var = tk.BooleanVar(
+            value=bool(self.settings.schedule_on or self.settings.schedule_off))
+        self.schedule_on_var = tk.StringVar(value=self.settings.schedule_on)
+        self.schedule_off_var = tk.StringVar(value=self.settings.schedule_off)
+        self.check_updates_var = tk.BooleanVar(
+            value=self.settings.check_updates)
+        self.update_var = tk.StringVar()
+        self._monitor_labels: dict[str, int] = {}
         self.mode_var = tk.StringVar(value=self.settings.mode)
         self.fps_var = tk.IntVar(value=self.settings.fps)
         self.min_bright_var = tk.IntVar(value=self.settings.min_bright)
@@ -455,6 +505,26 @@ class AmbilightApp:
         title.grid(row=0, column=0, columnspan=3, sticky="w",
                    pady=(0, 4))
         return title
+
+    def _monitor_choices(self) -> list[str]:
+        raw: list[dict] = []
+        try:
+            with mss.MSS() as sct:
+                raw = sct.monitors[1:]
+        except Exception:
+            raw = []
+        choices = monitor_choices(raw) if raw else {}
+        if not choices:
+            fallback = f"{self.settings.monitor} — ?×?"
+            choices = {fallback: self.settings.monitor}
+        self._monitor_labels = choices
+        return list(choices)
+
+    def _monitor_label_for(self, index: int) -> str:
+        for label, value in self._monitor_labels.items():
+            if value == index:
+                return label
+        return next(iter(self._monitor_labels), "")
 
     def _build_widgets(self) -> None:
         self._shutdown_to_text = {
@@ -567,9 +637,26 @@ class AmbilightApp:
         self.advanced_button.grid(row=5, column=0, columnspan=3, sticky="w",
                                   pady=(2, 0))
 
-        self.advanced_frame = tk.Frame(backlight, bg=PALETTE["card"])
-        self.advanced_frame.grid(row=6, column=0, columnspan=3, sticky="ew",
-                                 pady=(2, 0))
+        self.advanced_canvas = tk.Canvas(
+            backlight, bg=PALETTE["card"], height=ADVANCED_HEIGHT,
+            highlightthickness=0, bd=0)
+        self.advanced_canvas.grid(row=6, column=0, columnspan=3,
+                                  sticky="ew", pady=(2, 0))
+        self.advanced_scroll = tk.Scrollbar(
+            backlight, orient="vertical", width=10, bd=0,
+            highlightthickness=0, bg=PALETTE["control"],
+            troughcolor=PALETTE["card"], activebackground=PALETTE["border"],
+            command=self.advanced_canvas.yview)
+        self.advanced_scroll.grid(row=6, column=3, sticky="ns")
+        self.advanced_canvas.configure(yscrollcommand=self.advanced_scroll.set)
+        self.advanced_frame = tk.Frame(self.advanced_canvas,
+                                       bg=PALETTE["card"])
+        self._advanced_window = self.advanced_canvas.create_window(
+            0, 0, anchor="nw", window=self.advanced_frame)
+        self.advanced_canvas.bind("<Configure>", self._resize_advanced)
+        self.advanced_frame.bind(
+            "<Configure>", lambda _event: self._sync_advanced())
+        self.advanced_canvas.bind("<MouseWheel>", self._scroll_advanced)
         self.mode_combo = self._combo(
             self.advanced_frame, 0, 0, i18n.tr("mode"), self.mode_var,
             ("top", "average", "edge"), 8)
@@ -604,8 +691,62 @@ class AmbilightApp:
                                  pady=(2, 0))
         self.shutdown_var.set(self._shutdown_to_text.get(
             self.settings.shutdown, self._shutdown_to_text["rear"]))
+
+        self._label(self.advanced_frame, i18n.tr("monitor")).grid(
+            row=2, column=0, sticky="w", pady=(2, 0))
+        self.monitor_combo = ttk.Combobox(
+            self.advanced_frame, textvariable=self.monitor_var,
+            values=self._monitor_choices(), state="readonly", width=24,
+            style="Dark.TCombobox")
+        self.monitor_combo.grid(row=2, column=1, columnspan=3, sticky="w",
+                                pady=(2, 0))
+        self.monitor_combo.bind("<<ComboboxSelected>>", self._on_change)
+        self.monitor_var.set(self._monitor_label_for(self.settings.monitor))
+
+        self.schedule_check = tk.Checkbutton(
+            self.advanced_frame, text=i18n.tr("schedule"),
+            variable=self.schedule_var, command=self._on_schedule_toggle,
+            bg=PALETTE["card"], fg=PALETTE["text"],
+            activebackground=PALETTE["card"],
+            activeforeground=PALETTE["text"],
+            selectcolor=PALETTE["control"], highlightthickness=0, bd=0,
+            font=_font(9))
+        self.schedule_check.grid(row=3, column=0, sticky="w", pady=(2, 0))
+        self._label(self.advanced_frame, i18n.tr("schedule_off")).grid(
+            row=3, column=1, sticky="w", padx=(4, 4), pady=(2, 0))
+        self.schedule_off_entry = ttk.Entry(
+            self.advanced_frame, textvariable=self.schedule_off_var,
+            width=6, style="Dark.TEntry")
+        self.schedule_off_entry.grid(row=3, column=2, sticky="w",
+                                     pady=(2, 0))
+        self._label(self.advanced_frame, i18n.tr("schedule_on")).grid(
+            row=3, column=3, sticky="w", padx=(8, 4), pady=(2, 0))
+        self.schedule_on_entry = ttk.Entry(
+            self.advanced_frame, textvariable=self.schedule_on_var,
+            width=6, style="Dark.TEntry")
+        self.schedule_on_entry.grid(row=3, column=4, sticky="w",
+                                    pady=(2, 0))
+        for entry in (self.schedule_off_entry, self.schedule_on_entry):
+            entry.bind("<FocusOut>", self._on_change)
+            entry.bind("<Return>", self._on_change)
+
+        self.check_updates_check = tk.Checkbutton(
+            self.advanced_frame, text=i18n.tr("check_updates"),
+            variable=self.check_updates_var, command=self._on_change,
+            bg=PALETTE["card"], fg=PALETTE["text"],
+            activebackground=PALETTE["card"],
+            activeforeground=PALETTE["text"],
+            selectcolor=PALETTE["control"], highlightthickness=0, bd=0,
+            font=_font(9))
+        self.check_updates_check.grid(row=4, column=0, columnspan=4,
+                                      sticky="w", pady=(2, 0))
+        self._sync_schedule_entries()
+        for child in self.advanced_frame.winfo_children():
+            child.bind("<MouseWheel>", self._scroll_advanced)
+        self._sync_advanced()
         if not self._advanced_visible:
-            self.advanced_frame.grid_remove()
+            self.advanced_canvas.grid_remove()
+            self.advanced_scroll.grid_remove()
         self._bind_advanced()
 
         # --- карточка «Свет» ---
@@ -636,21 +777,34 @@ class AmbilightApp:
 
         bottom = tk.Frame(self.outer, bg=PALETTE["bg"])
         bottom.grid(row=5, column=0, sticky="ew", pady=(1, 0))
-        bottom.columnconfigure(1, weight=1)
+        bottom.columnconfigure(2, weight=1)
         self.pause_button = ttk.Button(bottom, style="Accent.TButton",
                                        command=self.toggle_pause)
         self.pause_button.grid(row=0, column=0)
+        self.diagnostics_button = ttk.Button(
+            bottom, text=i18n.tr("diagnostics"), style="Card.TButton",
+            command=self.show_diagnostics)
+        self.diagnostics_button.grid(row=0, column=1, padx=(8, 0))
         self.autostart_check = tk.Checkbutton(
             bottom, text=i18n.tr("autostart"), variable=self.autostart_var,
             command=self._on_autostart, bg=PALETTE["bg"],
             fg=PALETTE["text"], activebackground=PALETTE["bg"],
             activeforeground=PALETTE["text"], selectcolor=PALETTE["control"],
             highlightthickness=0, bd=0, font=_font(9))
-        self.autostart_check.grid(row=0, column=1, sticky="e")
+        self.autostart_check.grid(row=0, column=3, sticky="e")
 
+        version_row = tk.Frame(self.outer, bg=PALETTE["bg"])
+        version_row.grid(row=6, column=0, sticky="ew")
+        version_row.columnconfigure(1, weight=1)
+        self.update_label = self._label(
+            version_row, variable=self.update_var, size=7,
+            fg=PALETTE["muted"])
+        self.update_label.grid(row=0, column=0, sticky="w")
+        self.update_label.configure(cursor="hand2")
+        self.update_label.bind("<Button-1>", lambda _event: self._open_update())
         self.version_label = self._label(
-            self.outer, version_text(), size=7, fg=PALETTE["muted"])
-        self.version_label.grid(row=6, column=0, sticky="e")
+            version_row, version_text(), size=7, fg=PALETTE["muted"])
+        self.version_label.grid(row=0, column=1, sticky="e")
 
     def _paint_choice(self, widget, selected: bool) -> None:
         """Пилюля-переключатель: выбранная — акцентная с тёмным текстом."""
@@ -787,6 +941,13 @@ class AmbilightApp:
             self.front_bright_var.set(settings.front_bright)
             self.front_ct_var.set(settings.front_ct)
             self.front_on_var.set(settings.front_on)
+            self.monitor_var.set(self._monitor_label_for(settings.monitor))
+            self.schedule_var.set(bool(settings.schedule_on
+                                       or settings.schedule_off))
+            self.schedule_on_var.set(settings.schedule_on)
+            self.schedule_off_var.set(settings.schedule_off)
+            self.check_updates_var.set(settings.check_updates)
+            self._sync_schedule_entries()
             self.shutdown_var.set(self._shutdown_to_text.get(
                 settings.shutdown, self._shutdown_to_text["rear"]))
             self.autostart_var.set(settings.autostart)
@@ -829,6 +990,13 @@ class AmbilightApp:
                                          self.settings.front_bright),
             front_ct=self._int_value(self.front_ct_var, self.settings.front_ct),
             front_on=bool(self.front_on_var.get()),
+            monitor=self._monitor_labels.get(
+                self.monitor_var.get(), self.settings.monitor),
+            schedule_on=(self.schedule_on_var.get().strip()
+                         if self.schedule_var.get() else ""),
+            schedule_off=(self.schedule_off_var.get().strip()
+                          if self.schedule_var.get() else ""),
+            check_updates=bool(self.check_updates_var.get()),
             language=self.language_var.get() or self.settings.language,
         )
         return Settings.from_dict(data)
@@ -948,6 +1116,22 @@ class AmbilightApp:
             text=i18n.tr("light_on" if on else "light_off"),
             style="Accent.TButton" if on else "Card.TButton")
 
+    def _sync_schedule_entries(self) -> None:
+        state = "normal" if self.schedule_var.get() else "disabled"
+        for entry in (getattr(self, "schedule_off_entry", None),
+                      getattr(self, "schedule_on_entry", None)):
+            if entry is not None:
+                entry.configure(state=state)
+
+    def _on_schedule_toggle(self) -> None:
+        if self._building or self._quitting:
+            return
+        if not self.schedule_var.get():
+            self.schedule_off_var.set("")
+            self.schedule_on_var.set("")
+        self._sync_schedule_entries()
+        self._on_change()
+
     def _toggle_front_on(self) -> None:
         """Основной свет: config + рестарт — лампа принимает toggle на старте."""
         if self._building or self._quitting or not self._built:
@@ -1023,7 +1207,9 @@ class AmbilightApp:
             if restart:
                 self.restart_button.grid()
             if advanced:
-                self.advanced_frame.grid()
+                self.advanced_canvas.grid()
+                self.advanced_scroll.grid()
+                self._sync_advanced()
                 self.advanced_button.configure(
                     text="▾ " + i18n.tr("advanced"))
         finally:
@@ -1176,6 +1362,20 @@ class AmbilightApp:
 
     def _pause_text(self) -> str:
         return i18n.tr("resume" if self.settings.paused else "pause")
+
+    def _poll_schedule(self) -> None:
+        """Раз в 30 с применить расписание через существующую паузу."""
+        self._schedule_job = None
+        if self._quitting:
+            return
+        state = schedule.schedule_state(
+            self.settings.schedule_on, self.settings.schedule_off,
+            datetime.now())
+        if state == "off" and not self.settings.paused:
+            self.toggle_pause()
+        elif state == "on" and self.settings.paused:
+            self.toggle_pause()
+        self._schedule_job = self._after(30000, self._poll_schedule)
 
     def _update_pause_ui(self) -> None:
         if hasattr(self, "pause_button"):
@@ -1530,6 +1730,119 @@ class AmbilightApp:
             except Exception:
                 pass
 
+    def _start_hotkey(self) -> None:
+        """Ctrl+Alt+P: очередь трея — потокобезопасный путь в Tk."""
+        self._hotkey = Hotkey(lambda: self._actions.put("pause"),
+                              log=lambda text: print(text))
+        self._hotkey.start()
+
+    def _stop_hotkey(self) -> None:
+        hotkey = self._hotkey
+        self._hotkey = None
+        if hotkey is not None:
+            try:
+                hotkey.stop()
+            except Exception:
+                pass
+
+    def _open_update(self) -> None:
+        try:
+            import webbrowser
+            webbrowser.open(
+                "https://github.com/trn2022v/ambilight-app/releases/latest")
+        except Exception:
+            pass
+
+    def _maybe_check_updates(self) -> None:
+        """Один запрос в сутки, в фоне; dev и выключенная галочка — молчим."""
+        if not self.settings.check_updates:
+            return
+        if str(APP_VERSION).strip().lower() == "dev":
+            return
+        marker = self.log_path.parent / "update-checked.txt"
+        try:
+            if time.time() - marker.stat().st_mtime < 86400:
+                return
+        except OSError:
+            pass
+        threading.Thread(target=self._check_updates_worker, daemon=True,
+                         name="ambilight-update").start()
+
+    def _check_updates_worker(self) -> None:
+        tag = None
+        try:
+            tag = updates.fetch_latest()
+        except Exception:
+            tag = None
+        try:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            (self.log_path.parent / "update-checked.txt").write_text(
+                str(int(time.time())), encoding="utf-8")
+        except OSError:
+            pass
+        if tag and updates.is_newer(tag, APP_VERSION):
+            self._actions.put(("update",
+                               str(tag).strip().lstrip("vV")))
+
+    def _show_update(self, version: str) -> None:
+        self.update_var.set(i18n.tr("update_available", version=version))
+
+    def diagnostics_payload(self) -> str:
+        try:
+            status = self.supervisor.status()
+        except Exception as exc:
+            status = {"state": "status unavailable", "error": str(exc)}
+        return diagnostics_text(APP_VERSION, self.config_path, self.log_path,
+                                status)
+
+    def show_diagnostics(self) -> None:
+        """Модальное окно диагностики; не должно ронять окно."""
+        text = self.diagnostics_payload()
+        top = tk.Toplevel(self.root)
+        self._diagnostics_window = top
+        top.title(i18n.tr("diagnostics"))
+        top.configure(bg=PALETTE["bg"])
+        top.transient(self.root)
+        try:
+            top.grab_set()
+        except tk.TclError:
+            pass
+        body = tk.Text(top, wrap="word", width=72, height=18,
+                       bg=PALETTE["control"], fg=PALETTE["text"],
+                       insertbackground=PALETTE["text"], relief="flat",
+                       highlightthickness=1,
+                       highlightbackground=PALETTE["border"],
+                       font=_font(9), padx=8, pady=8)
+        body.insert("1.0", text)
+        body.configure(state="disabled")
+        body.pack(fill="both", expand=True, padx=10, pady=(10, 6))
+
+        buttons = tk.Frame(top, bg=PALETTE["bg"])
+        buttons.pack(fill="x", padx=10, pady=(0, 10))
+        ttk.Button(buttons, text=i18n.tr("open_folder"),
+                   style="Card.TButton",
+                   command=self._open_log_folder).pack(side="left")
+        ttk.Button(buttons, text=i18n.tr("copy"), style="Card.TButton",
+                   command=lambda: self._copy_diagnostics(text)).pack(
+                       side="left", padx=(8, 0))
+        ttk.Button(buttons, text="OK",
+                   style="Accent.TButton",
+                   command=top.destroy).pack(side="right")
+
+    def _open_log_folder(self) -> None:
+        try:
+            import os
+            os.startfile(str(self.log_path.parent))
+        except Exception:
+            pass
+
+    def _copy_diagnostics(self, text: str) -> None:
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+        except tk.TclError:
+            pass
+
     def _drain_actions(self) -> None:
         self._actions_job = None
         while True:
@@ -1552,6 +1865,8 @@ class AmbilightApp:
                 if self._restart_pending and not self._quitting:
                     self._restart_pending = False
                     self._apply_live()
+            elif action == "update":
+                self._show_update(str(payload))
         self._actions_job = self._after(ACTION_POLL_MS, self._drain_actions)
 
     def show(self) -> None:
@@ -1573,12 +1888,43 @@ class AmbilightApp:
     def toggle_advanced(self) -> None:
         self._advanced_visible = not self._advanced_visible
         if self._advanced_visible:
-            self.advanced_frame.grid()
+            self.advanced_canvas.grid()
+            self.advanced_scroll.grid()
+            self._sync_advanced()
             self.advanced_button.configure(text="▾ " + i18n.tr("advanced"))
         else:
-            self.advanced_frame.grid_remove()
+            self.advanced_canvas.grid_remove()
+            self.advanced_scroll.grid_remove()
             self.advanced_button.configure(text="▸ " + i18n.tr("advanced"))
         self._fit_size()
+
+    def _resize_advanced(self, event) -> None:
+        try:
+            self.advanced_canvas.itemconfigure(
+                self._advanced_window, width=max(1, event.width))
+        except tk.TclError:
+            pass
+        self._sync_advanced()
+
+    def _sync_advanced(self) -> None:
+        if not hasattr(self, "advanced_canvas"):
+            return
+        try:
+            self.advanced_frame.update_idletasks()
+            width = max(1, self.advanced_canvas.winfo_width())
+            height = max(1, self.advanced_frame.winfo_reqheight())
+            self.advanced_canvas.configure(
+                scrollregion=(0, 0, width, height),
+                height=ADVANCED_HEIGHT)
+        except tk.TclError:
+            pass
+
+    def _scroll_advanced(self, event) -> None:
+        try:
+            self.advanced_canvas.yview_scroll(
+                int(-event.delta / 120) or -1, "units")
+        except (tk.TclError, AttributeError):
+            pass
 
     def _fit_size(self) -> None:
         """Подогнать окно под содержимое — и по ширине, и по высоте.
@@ -1636,6 +1982,7 @@ class AmbilightApp:
         self._status_job = None
         self._actions_job = None
         self._save_job = None
+        self._schedule_job = None
         self._front_job = None
         self._front_retry_job = None
 
@@ -1653,6 +2000,7 @@ class AmbilightApp:
             self.build()
         if not self._start_tray():
             self._fallback_without_tray()
+        self._start_hotkey()
         self._actions_job = self._after(ACTION_POLL_MS, self._drain_actions)
         if self.settings.ip.strip():
             self._start_engine()
@@ -1660,6 +2008,8 @@ class AmbilightApp:
             self._discover_job = self._after(DISCOVER_DELAY_MS,
                                              self.start_discovery)
         self._status_job = self._after(STATUS_INTERVAL_MS, self._poll_status)
+        self._poll_schedule()
+        self._maybe_check_updates()
         if not self.minimized:
             self.show()
         self.root.mainloop()
@@ -1676,6 +2026,7 @@ class AmbilightApp:
         except Exception:
             pass
         self._stop_tray()
+        self._stop_hotkey()
         try:
             self.root.destroy()
         except tk.TclError:
@@ -1687,6 +2038,7 @@ class AmbilightApp:
         self._flush_save()
         self._cancel_jobs()
         self._stop_tray()
+        self._stop_hotkey()
         try:
             self.root.destroy()
         except tk.TclError:

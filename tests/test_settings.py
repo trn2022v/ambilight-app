@@ -191,3 +191,12 @@ def test_fps_idle_and_monitor_defaults_and_clamps():
 
     parsed = settings.Settings.from_dict({"fps_idle": "12", "monitor": "3"})
     assert (parsed.fps_idle, parsed.monitor) == (12, 3)
+
+def test_schedule_and_update_keys_roundtrip():
+    s = settings.Settings.from_dict({
+        "schedule_on": "07:00", "schedule_off": "23:30",
+        "check_updates": False,
+    })
+    assert (s.schedule_on, s.schedule_off) == ("07:00", "23:30")
+    assert s.check_updates is False
+    assert s.to_dict()["schedule_off"] == "23:30"

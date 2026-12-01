@@ -34,6 +34,9 @@ DEFAULT_CONFIG = {
     "front_bright": 60,
     "front_ct": 4000,
     "front_on": True,
+    "schedule_on": "",
+    "schedule_off": "",
+    "check_updates": True,
 }
 
 
