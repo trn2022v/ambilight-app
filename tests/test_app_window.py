@@ -1211,6 +1211,7 @@ def test_window_height_covers_the_footer_after_every_reflow(tmp_path):
         assert instance.pause_button.winfo_ismapped()
         assert instance.diagnostics_button.winfo_ismapped()
         collapsed_height = instance.root.winfo_height()
+        collapsed_width = instance.root.winfo_width()
         assert not any(w.winfo_class() == "TScrollbar"
                        for w in descendants(instance.root))
 
@@ -1229,9 +1230,16 @@ def test_window_height_covers_the_footer_after_every_reflow(tmp_path):
         assert instance.root.winfo_height() >= instance.root.winfo_reqheight()
         assert instance.pause_button.winfo_ismapped()
         assert instance.diagnostics_button.winfo_ismapped()
+        assert instance.root.winfo_width() <= collapsed_width + 40
         rows = instance.advanced_frame.winfo_children()
-        assert len(rows) == 18
+        assert len(rows) == 13
         assert all(row.winfo_ismapped() for row in rows)
+        for parent in [instance.advanced_frame] + list(rows):
+            width = parent.winfo_width()
+            height = parent.winfo_height()
+            for child in parent.winfo_children():
+                assert child.winfo_x() + child.winfo_width() <= width
+                assert child.winfo_y() + child.winfo_height() <= height
         assert not any(w.winfo_class() == "TScrollbar"
                        for w in descendants(instance.root))
 
@@ -1240,6 +1248,7 @@ def test_window_height_covers_the_footer_after_every_reflow(tmp_path):
             instance.root.update_idletasks()
             instance.root.update()
         assert instance.root.winfo_height() == collapsed_height
+        assert instance.root.winfo_width() == collapsed_width
     finally:
         i18n.set_language("en")
         instance.destroy()
