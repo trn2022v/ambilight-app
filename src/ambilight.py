@@ -801,12 +801,12 @@ class FrontTcp:
         result = obj.get("result")
         if not isinstance(result, list) or not result:
             raise ValueError("no result")
-        return int(float(result[0]))
+        return result[0]
 
     def _confirm(self, prop, target, tolerance):
         """``True`` — совпало, ``False`` — нет, ``None`` — связь умерла."""
         try:
-            value = self._read_prop(prop)
+            value = int(float(self._read_prop(prop)))
         except (OSError, ValueError, TypeError):
             self.close()
             try:
@@ -815,6 +815,56 @@ class FrontTcp:
                 pass
             return None
         return abs(value - int(target)) <= tolerance
+
+    def ensure_main_power(self, want_on):
+        """Включить/выключить основной свет: только ``toggle``, без set.
+
+        ``main_power`` читается всегда, а ``toggle`` переключает состояние —
+        идемпотентной команды нет. Поэтому сначала сравниваем и шлём
+        ``toggle`` только при расхождении, затем читаем и при необходимости
+        повторяем один раз через 300 мс. Ошибки не выходят наружу; лампа
+        остаётся в прежнем состоянии.
+        """
+        desired = "on" if want_on else "off"
+        current = self._read_main_power()
+        if current is None:
+            return False
+        if current == desired:
+            return True
+
+        for attempt in (0, 1):
+            try:
+                self._send_once("toggle", [])
+            except OSError:
+                self.close()
+                return False
+            self.last_used = time.monotonic()
+            current = self._read_main_power()
+            if current == desired:
+                return True
+            if current is None:
+                return False
+            if attempt == 0:
+                time.sleep(0.3)
+            # Ответ мог быть error; состояние не изменилось — вторая
+            # попытка всё равно уместна.
+        return False
+
+    def _read_main_power(self):
+        if self.sock is None:
+            try:
+                self._connect()
+            except OSError:
+                return None
+        try:
+            return str(self._read_prop("main_power"))
+        except (OSError, ValueError, TypeError):
+            self.close()
+            try:
+                self._connect()
+            except OSError:
+                pass
+            return None
 
     def send(self, method, params):
         """Отправить команду; ``False`` — лампа не приняла/не подтвердила."""
@@ -966,7 +1016,7 @@ def load_config():
     default = {"ip": "192.168.1.10", "fps": 15, "mode": "top", "top": 0.25,
                "bright": 80, "saturation": 1.35, "min_bright": 8,
                "zones": 3, "shutdown": "all", "smooth_ms": 150,
-               "front_bright": 60, "front_ct": 4000}
+               "front_bright": 60, "front_ct": 4000, "front_on": True}
     if os.path.exists(CONFIG):
         try:
             with open(CONFIG, encoding="utf-8-sig") as f:
@@ -1407,6 +1457,9 @@ def main():
         dark = False
         # Уровень яркости UDP-сессии уже отправлен (до первого сегмента).
         level_sent = False
+        # Основной свет: toggle применяется один раз на сессию, до сегментов.
+        main_power_done = False
+        front_on = bool(cfg.get("front_on", True))
         frame_delay = 1.0 / max(1.0, args.fps)
         next_tick = time.perf_counter()
         tcp_last = 0.0
@@ -1576,9 +1629,10 @@ def main():
                 had_token = bool(udp.token)
 
                 if udp.token is None:
-                    # Новая сессия начнётся с нуля: уровень яркости нужно
-                    # отправить до её первого сегмента.
+                    # Новая сессия начнётся с нуля: уровень яркости и
+                    # состояние основного света применяем заново.
                     level_sent = False
+                    main_power_done = False
                     if wall - udp_try >= 4.0:
                         udp_try = wall
                         udp.reopen()
@@ -1591,6 +1645,11 @@ def main():
                 # ошибки внутри FrontLight/FrontTcp. UDP-сессия не участвует.
                 front.poll(now)
                 if udp.token is not None:
+                    if not main_power_done:
+                        # main_power читается всегда, toggle — только раннее
+                        # окно сессии, до первого set_segment_rgb.
+                        front_tcp.ensure_main_power(front_on)
+                        main_power_done = True
                     front.tick(now)
                     front_tcp.idle()
                 else:

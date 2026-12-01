@@ -49,6 +49,7 @@ class LoopbackLamp:
         self.received_tcp = []
         self.bright = 60
         self.ct = 4000
+        self.main_power = "on"
         self.stop_event = threading.Event()
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp.bind(("127.0.0.1", 0))
@@ -127,12 +128,17 @@ class LoopbackLamp:
                         self.ct = int(float(params[0]))
                     except (IndexError, TypeError, ValueError):
                         pass
+                elif method == "toggle":
+                    self.main_power = ("off" if self.main_power == "on"
+                                       else "on")
                 if method == "get_prop":
                     values = []
                     for prop in params:
                         values.append({"bright": str(self.bright),
                                        "ct": str(self.ct),
-                                       "power": "on"}.get(prop, "ok"))
+                                       "power": "on",
+                                       "main_power": self.main_power}.get(
+                                           prop, "ok"))
                     reply = {"id": obj.get("id"), "result": values}
                 else:
                     reply = {"id": obj.get("id"), "result": ["ok"]}
@@ -397,12 +403,15 @@ def test_front_light_survives_a_failed_send():
 class ScriptedLamp:
     """Loopback TCP-лампа: отвечает заготовками и умеет рвать соединение."""
 
-    def __init__(self, *replies, close_after=None, ignore_first=()):
+    def __init__(self, *replies, close_after=None, ignore_first=(),
+                 main_power="on", ignore_first_toggle=False):
         self.script = list(replies)
         self.close_after = close_after
         self.ignored = set(ignore_first)
         self.bright = 60
         self.ct = 4000
+        self.main_power = main_power
+        self.ignore_first_toggle = ignore_first_toggle
         self.connections = 0
         self.received = []
         self.stop_event = threading.Event()
@@ -425,6 +434,12 @@ class ScriptedLamp:
                 self.bright = int(float(params[0]))
             elif method == "set_ct_abx":
                 self.ct = int(float(params[0]))
+            elif method == "toggle":
+                if self.ignore_first_toggle:
+                    self.ignore_first_toggle = False
+                else:
+                    self.main_power = ("off" if self.main_power == "on"
+                                       else "on")
         except (IndexError, TypeError, ValueError):
             pass
 
@@ -439,6 +454,8 @@ class ScriptedLamp:
                 values.append(str(self.ct))
             elif prop == "power":
                 values.append("on")
+            elif prop == "main_power":
+                values.append(self.main_power)
             else:
                 values.append("ok")
         return {"id": obj.get("id"), "result": values}
@@ -632,6 +649,50 @@ def test_error_reply_is_not_resent():
     try:
         assert client.send("set_ct_abx", [5200, "smooth", 200]) is False
         assert [obj["method"] for obj in lamp.received] == ["set_ct_abx"]
+    finally:
+        client.close()
+        lamp.close()
+
+def test_main_power_toggles_when_needed():
+    import ambilight
+
+    lamp = ScriptedLamp(main_power="off")
+    client = ambilight.FrontTcp("127.0.0.1", port=lamp.port)
+    try:
+        assert client.ensure_main_power(True) is True
+        assert [obj["method"] for obj in lamp.received] == [
+            "get_prop", "toggle", "get_prop"]
+        assert lamp.received[0]["params"] == ["main_power"]
+        assert lamp.main_power == "on"
+    finally:
+        client.close()
+        lamp.close()
+
+
+def test_main_power_already_on_sends_no_toggle():
+    import ambilight
+
+    lamp = ScriptedLamp(main_power="on")
+    client = ambilight.FrontTcp("127.0.0.1", port=lamp.port)
+    try:
+        assert client.ensure_main_power(True) is True
+        assert [obj["method"] for obj in lamp.received] == ["get_prop"]
+    finally:
+        client.close()
+        lamp.close()
+
+
+def test_main_power_retries_toggle_once():
+    import ambilight
+
+    lamp = ScriptedLamp(main_power="off", ignore_first_toggle=True)
+    client = ambilight.FrontTcp("127.0.0.1", port=lamp.port)
+    try:
+        assert client.ensure_main_power(True) is True
+        methods = [obj["method"] for obj in lamp.received]
+        assert methods == ["get_prop", "toggle", "get_prop",
+                           "toggle", "get_prop"]
+        assert lamp.main_power == "on"
     finally:
         client.close()
         lamp.close()

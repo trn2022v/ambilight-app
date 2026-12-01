@@ -1000,3 +1000,28 @@ def test_seed_write_failure_is_retried_once(tmp_path, monkeypatch):
             encoding="utf-8")) == {"bright": 33, "ct": 4800}
     finally:
         instance.destroy()
+
+def test_main_light_toggle_flips_saves_and_restarts(tmp_path):
+    class RunningSupervisor(FakeSupervisor):
+        def is_running(self):
+            return True
+
+    instance = make_app(tmp_path, {"ip": "192.168.1.10",
+                                   "front_on": True})
+    instance.supervisor = RunningSupervisor()
+    try:
+        assert instance.front_on_var.get() is True
+        assert instance.front_on_button.cget("text") == i18n.tr("light_on")
+
+        instance.front_on_button.invoke()
+        assert instance.front_on_var.get() is False
+        assert read_config(tmp_path)["front_on"] is False
+        assert instance.front_on_button.cget("text") == i18n.tr("light_off")
+        assert instance._restart_job is not None
+
+        instance.front_on_button.invoke()
+        assert instance.front_on_var.get() is True
+        assert read_config(tmp_path)["front_on"] is True
+        assert instance._restart_job is not None
+    finally:
+        instance.destroy()

@@ -12,6 +12,7 @@ KEYS = {
     "find", "open", "zones", "zones_1", "zones_2", "zones_3",
     "dial_works", "dial_static", "lamp_card", "backlight",
     "brightness", "saturation", "strip_screen", "light",
+    "light_on", "light_off",
     "front_brightness", "front_temperature", "language_ru", "language_en",
     "advanced",
     "mode", "fps", "min_bright", "shutdown",

@@ -67,6 +67,7 @@ class Settings:
     paused: bool = False
     front_bright: int = 60
     front_ct: int = 4000
+    front_on: bool = True
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object] | None) -> "Settings":
@@ -96,6 +97,7 @@ class Settings:
             paused=_as_bool(data.get("paused"), default.paused),
             front_bright=_as_int(data.get("front_bright"), default.front_bright),
             front_ct=_as_int(data.get("front_ct"), default.front_ct),
+            front_on=_as_bool(data.get("front_on"), default.front_on),
         )
 
     def to_dict(self) -> dict:

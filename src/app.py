@@ -372,6 +372,7 @@ class AmbilightApp:
         self.front_bright_value_var = tk.StringVar()
         self.front_ct_var = tk.IntVar(value=self.settings.front_ct)
         self.front_ct_value_var = tk.StringVar()
+        self.front_on_var = tk.BooleanVar(value=self.settings.front_on)
         self.mode_var = tk.StringVar(value=self.settings.mode)
         self.fps_var = tk.IntVar(value=self.settings.fps)
         self.min_bright_var = tk.IntVar(value=self.settings.min_bright)
@@ -601,7 +602,14 @@ class AmbilightApp:
         self.light_card.grid(row=3, column=0, sticky="ew", pady=(0, 6))
         light = self.light_card.body
         light.columnconfigure(1, weight=1)
-        self.light_title_label = self._card_title(light, i18n.tr("light"))
+        self.light_title_label = self._label(light, i18n.tr("light"),
+                                             size=10, bold=True)
+        self.light_title_label.grid(row=0, column=0, columnspan=2,
+                                    sticky="w", pady=(0, 6))
+        self.front_on_button = ttk.Button(
+            light, style="Card.TButton", command=self._toggle_front_on)
+        self.front_on_button.grid(row=0, column=2, sticky="e", pady=(0, 6))
+        self._update_front_on_button()
         self.front_bright_scale = self._scale_row(
             light, 1, i18n.tr("front_brightness"), self.front_bright_var,
             1, 100, self.front_bright_value_var)
@@ -763,6 +771,7 @@ class AmbilightApp:
             self.min_bright_var.set(settings.min_bright)
             self.front_bright_var.set(settings.front_bright)
             self.front_ct_var.set(settings.front_ct)
+            self.front_on_var.set(settings.front_on)
             self.shutdown_var.set(self._shutdown_to_text.get(
                 settings.shutdown, self._shutdown_to_text["rear"]))
             self.autostart_var.set(settings.autostart)
@@ -804,6 +813,7 @@ class AmbilightApp:
             front_bright=self._int_value(self.front_bright_var,
                                          self.settings.front_bright),
             front_ct=self._int_value(self.front_ct_var, self.settings.front_ct),
+            front_on=bool(self.front_on_var.get()),
             language=self.language_var.get() or self.settings.language,
         )
         return Settings.from_dict(data)
@@ -908,6 +918,28 @@ class AmbilightApp:
         self._refresh_value_labels()
         self._schedule_front_write()
         self._schedule_save()
+
+    def _update_front_on_button(self) -> None:
+        if not hasattr(self, "front_on_button"):
+            return
+        on = bool(self.front_on_var.get())
+        self.front_on_button.configure(
+            text=i18n.tr("light_on" if on else "light_off"),
+            style="Accent.TButton" if on else "Card.TButton")
+
+    def _toggle_front_on(self) -> None:
+        """Основной свет: config + рестарт — лампа принимает toggle на старте."""
+        if self._building or self._quitting or not self._built:
+            return
+        self._clear_error()
+        value = not bool(self.front_on_var.get())
+        self.front_on_var.set(value)
+        self.settings = Settings.from_dict(
+            {**self.settings.to_dict(), "front_on": value})
+        self._update_front_on_button()
+        self._save()
+        if self.supervisor.is_running():
+            self._schedule_restart()
 
     def _on_language_change(self, *_args) -> None:
         if self._building or self._quitting or not self._built:

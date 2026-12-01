@@ -171,3 +171,10 @@ def test_zones_label_returns_dial_warning_key():
 def test_roundtrip_keeps_unknown_keys_out():
     d = settings.Settings.from_dict({"ip": "1.2.3.4", "junk": 1}).to_dict()
     assert d["ip"] == "1.2.3.4" and "junk" not in d
+
+def test_front_on_default_and_roundtrip():
+    assert settings.Settings().front_on is True
+    assert settings.Settings.from_dict({"front_on": False}).front_on is False
+    assert settings.Settings.from_dict({"front_on": 0}).front_on is False
+    assert settings.Settings.from_dict({"front_on": "yes"}).front_on is True
+    assert settings.Settings(front_on=False).to_dict()["front_on"] is False

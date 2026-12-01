@@ -91,6 +91,24 @@ class DummyTcp:
         pass
 
 
+class RecordingFrontTcp:
+    def __init__(self, _ip):
+        self.udp = None
+
+    def ensure_main_power(self, want_on):
+        self.udp.calls.append(("main_power", want_on))
+        return True
+
+    def send(self, _method, _params):
+        return True
+
+    def idle(self):
+        pass
+
+    def close(self):
+        pass
+
+
 def test_brightness_precedes_the_first_segment_once_per_session(
         engine_module, monkeypatch, tmp_path):
     engine = engine_module
@@ -111,6 +129,9 @@ def test_brightness_precedes_the_first_segment_once_per_session(
     pin_globals(monkeypatch, engine)
     monkeypatch.setattr(engine, "Tcp", DummyTcp)
     monkeypatch.setattr(engine, "Udp", lambda _ip: udp)
+    front = RecordingFrontTcp("")
+    front.udp = udp
+    monkeypatch.setattr(engine, "FrontTcp", lambda _ip: front)
     monkeypatch.setattr(engine.mss, "MSS", FakeScreen)
     monkeypatch.setattr(engine, "grab_zones", fake_grab)
     monkeypatch.setattr(sys, "argv", [
@@ -136,5 +157,8 @@ def test_brightness_precedes_the_first_segment_once_per_session(
         names = [method for method, _ in session]
         first_bright = names.index("bg_set_bright")
         first_segment = names.index("set_segment_rgb")
+        asserts_main = names.index("main_power")
+        assert asserts_main < first_segment
         assert first_bright < first_segment
         assert names.count("bg_set_bright") == 1
+        assert names.count("main_power") == 1
