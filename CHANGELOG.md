@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-01
+
+### Added
+
+- On/off for the main (white) light — a button in the «Свет» card. This model
+  exposes the front light as `main_power` and only accepts the relative
+  `toggle` command, early in a session, so the app reads the current state,
+  toggles only if it differs, confirms the result and remembers the choice in
+  `front_on`.
 ## [1.1.2] - 2026-12-01
 
 ### Fixed
