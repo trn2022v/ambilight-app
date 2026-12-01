@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.2] - 2026-12-01
+
+### Fixed
+
+- The backlight brightness slider now actually changes the light. The lamp
+  honours `bg_set_bright` only **before the first** `set_segment_rgb` of a
+  UDP session and silently drops it afterwards; the engine sent it the other
+  way round, so the level never landed (and the dark-scene dimming never
+  worked either). The level is now applied once per session, before the first
+  frame, and re-applied after every session reopen.
 ## [1.1.1] - 2026-12-01
 
 ### Fixed
