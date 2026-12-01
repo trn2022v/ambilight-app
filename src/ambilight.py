@@ -1405,6 +1405,8 @@ def main():
         prev_t = None
         last_color = None
         dark = False
+        # Уровень яркости UDP-сессии уже отправлен (до первого сегмента).
+        level_sent = False
         frame_delay = 1.0 / max(1.0, args.fps)
         next_tick = time.perf_counter()
         tcp_last = 0.0
@@ -1574,6 +1576,9 @@ def main():
                 had_token = bool(udp.token)
 
                 if udp.token is None:
+                    # Новая сессия начнётся с нуля: уровень яркости нужно
+                    # отправить до её первого сегмента.
+                    level_sent = False
                     if wall - udp_try >= 4.0:
                         udp_try = wall
                         udp.reopen()
@@ -1601,15 +1606,31 @@ def main():
 
                         if args.zones > 1:
                             raw = [clamp(c) for c in smooth]
-                            # тёмная сцена: серый лампа всё равно покажет белым,
-                            # поэтому ориентируемся на среднюю яркость участка
-                            if max(smooth_lum) < 25:
-                                # весь участок чёрный — гасим яркостью: питание по UDP не работает
+                            # Замер на лампе: bg_set_bright действует только до
+                            # первого set_segment_rgb этой UDP-сессии. После
+                            # него команда молча игнорируется. Поэтому уровень
+                            # шлём ровно один раз — перед первым сегментом.
+                            level_ok = True
+                            if udp.token and not level_sent:
+                                level_ok = udp.bright(lvl)
+                                note_sent(level_ok)
+                                if level_ok:
+                                    level_sent = True
+                                    last_color = lvl
+                            if not level_ok:
+                                ok = False
+                            elif max(smooth_lum) < 25:
+                                # тёмная сцена: гасим чёрными сегментами;
+                                # bg_set_bright после сегментов всё равно ignored
                                 if not dark:
+                                    black = [[0, 0, 0] for _ in raw]
                                     if udp.token:
-                                        ok = udp.bright(1) and udp.segments([[0, 0, 0] for _ in raw])
+                                        ok = udp.segments(black)
                                     else:
-                                        ok = tcp.cmd("bg_set_bright", [1, "sudden", 0])
+                                        ok = (tcp.cmd("bg_set_bright",
+                                                      [1, "sudden", 0])
+                                              and tcp.cmd("set_segment_rgb",
+                                                          [0 for _ in black]))
                                     note_sent(ok)
                                     if ok:
                                         last_color = None
@@ -1641,11 +1662,13 @@ def main():
                                 if changed and ok:
                                     last_segments = [list(c) for c in cols]
                                     last_seg_send = wall
-                                if ok and (last_color is None or abs(lvl - last_color) > 5):
-                                    if udp.token:
-                                        ok = udp.bright(lvl)
-                                        note_sent(ok)
-                                    elif wall - tcp_brt >= 3.0:
+                                # На UDP яркость уже отправлена до первого
+                                # сегмента и больше не принимается. Только
+                                # TCP-резерв шлёт её отдельным таймером.
+                                if ok and not udp.token and (
+                                        last_color is None
+                                        or abs(lvl - last_color) > 5):
+                                    if wall - tcp_brt >= 3.0:
                                         # яркость отдельным таймером: иначе на TCP
                                         # улетает две команды на один кадр и квота кончается
                                         ok = tcp.cmd("bg_set_bright", [lvl, "sudden", 0])
