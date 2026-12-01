@@ -85,6 +85,25 @@ Get-FileHash .\Ambilight.exe -Algorithm SHA256
 Окно честно пишет это под переключателем зон. Если крутилка важна — оставьте
 1 зону.
 
+### Особенности железа
+
+Всё ниже измерено на живой YLTD003 (прошивка 38). Пригодится, если пишете
+свой контроллер: половина этого не описана нигде.
+
+| Что ведёт себя неожиданно | Как на самом деле | Что делает приложение |
+|---|---|---|
+| SSDP, порт 1982 | не отвечает вообще | ищет лампу сканом TCP 55443 за ~1 с |
+| `set_bright` через UDP-сессию | молча игнорируется | яркость идёт по TCP |
+| `set_ct_abx` через UDP-сессию | работает | температура идёт там же |
+| Яркость и питание | принимаются только **до первого** `set_segment_rgb` в сессии; сегменты потом её не сбрасывают, но и не восстанавливают | уровень и свет ставятся один раз в начале сессии |
+| Передний белый свет | отдельное свойство `main_power`: `set_power` его не трогает, `set_main_power` не поддерживается | состояние читается, меняется только `toggle` |
+| Новые TCP-подключения | после серии лампа перестаёт отвечать на ~30 с | одно постоянное соединение, переподключение только при обрыве |
+| Простаивающий TCP-сокет | лампа его закрывает, а запись в него ошибки не даёт | после каждой команды читается ответ — так и ловится обрыв |
+| Команда в момент кадра | может потеряться, ответ при этом нормальный | значение читается обратно и при расхождении команда повторяется |
+| `get_prop` | работает и во время цветового потока | так проверяется, применилась ли команда |
+| UDP-сессия | не присылает `props`, физические изменения не видны | приложение не умеет «уступать» крутилке само |
+| Захват экрана | `BitBlt` падает с «файл не найден», когда рабочий стол недоступен (заблокирован, монитор выключен, старт до входа) | кадр пропускается, через 10 с статус «экран недоступен», дальше всё возвращается |
+
 ### Требования
 
 - Windows 10 или 11, x64;
@@ -210,6 +229,25 @@ build from source.
   video playing the physical controls feel stuck. Fine for a static picture.
 
 Pick 1 zone if you use the dial.
+
+### Hardware quirks
+
+Measured on a real YLTD003 (firmware 38). Useful if you write your own
+controller: most of this is undocumented.
+
+| Surprising behaviour | What actually happens | What the app does |
+|---|---|---|
+| SSDP, port 1982 | no answer at all | finds the lamp by scanning TCP 55443, ~1 s |
+| `set_bright` over the UDP session | silently ignored | brightness goes over TCP |
+| `set_ct_abx` over the UDP session | works | temperature goes the same way |
+| Brightness and power | accepted only **before the first** `set_segment_rgb` of a session; segments neither reset nor restore it | level and light are applied once, at the start of a session |
+| The white front light | a separate property `main_power`: `set_power` does not touch it, `set_main_power` is unsupported | state is read, changed only with `toggle` |
+| New TCP connections | after a burst the lamp stops answering for ~30 s | one persistent connection, reconnect only on a real failure |
+| An idle TCP socket | the lamp closes it, and writing to it raises nothing | every command's reply is read — that is how a dead socket is detected |
+| A command sent mid-frame | can be dropped while the reply still looks fine | the value is read back and the command repeated once on a mismatch |
+| `get_prop` | keeps working during the colour stream | that is how a command is confirmed |
+| The UDP session | sends no `props`, so physical changes are invisible | the app cannot "step aside" for the dial on its own |
+| Screen capture | `BitBlt` fails with "file not found" when there is no desktop (locked, display off, before login) | the frame is skipped, the status says "screen unavailable" after 10 s, everything resumes |
 
 ### Requirements
 
